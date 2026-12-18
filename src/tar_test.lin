@@ -1,0 +1,594 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+
+fun AllByteValues() -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < 256 {
+		out.Push(i as U8)
+		i += 1
+	}
+	out
+}
+
+fun RepeatChar(ch: U8, count: I64) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < count {
+		sb.AppendByte(ch)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun MustEncode(t: ^testing.Test, entries: List[Entry]) -> List[U8] {
+	match Encode(entries) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Encode failed: " + e)
+			let empty: List[U8] = []
+			empty
+		}
+	}
+}
+
+fun MustDecode(t: ^testing.Test, raw: List[U8]) -> List[Entry] {
+	match Decode(raw) {
+		.Ok(es) => es
+		.Err(e) => {
+			t.Fail("Decode failed: " + e)
+			let empty: List[Entry] = []
+			empty
+		}
+	}
+}
+
+fun FormatPaxLine(key: String, val: String) -> String {
+	// Record format: "<len> <key>=<val>\n"
+	let body = " " + key + "=" + val + "\n"
+	var guess = 1
+	for true {
+		let prefix = "${guess + body.Len()}"
+		if prefix.Len() == guess { return prefix + body }
+		guess = prefix.Len()
+	}
+	""
+}
+
+fun AppendRawTarRecord(out: List[U8], name: String, typeFlag: U8, payload: List[U8]) {
+	let hdr = NewZeroBlock()
+	WriteStringField(hdr, 0, 100, name)
+	_ = WriteNumericField(hdr, 100, 8, 0o644)
+	_ = WriteNumericField(hdr, 108, 8, 0)
+	_ = WriteNumericField(hdr, 116, 8, 0)
+	_ = WriteNumericField(hdr, 124, 12, payload.Len())
+	_ = WriteNumericField(hdr, 136, 12, 0)
+	hdr.Set(156, typeFlag)
+	WriteStringField(hdr, 257, 6, "ustar")
+	hdr.Set(262, 0 as U8)
+	hdr.Set(263, b'0')
+	hdr.Set(264, b'0')
+	FinalizeHeaderChecksum(hdr)
+	for b in hdr {
+		out.Push(b)
+	}
+	if payload.Len() > 0 {
+		AppendBytesAndPad512(out, payload)
+	}
+}
+
+@Test
+fun TestEntryConstructorsAndEmptyArchives(t: ^testing.Test) {
+	let f = Entry.File("hello.txt", "Lin tar!")
+	t.Equal(f.path, "hello.txt")
+	t.Equal(f.kind, EntryKind.Regular)
+	t.Equal(f.mode, 0o644)
+	t.Equal(f.Text(), "Lin tar!")
+	t.Equal(f.Size(), 8)
+	t.Equal(f.kind.ToString(), "Regular")
+
+	let d = Entry.Dir("docs")
+	t.Equal(d.kind, EntryKind.Directory)
+	t.Equal(d.mode, 0o755)
+	t.Equal(d.Size(), 0)
+	t.Equal(d.kind.ToString(), "Directory")
+
+	let sym = Entry.Symlink("docs/latest", "v0.1.0")
+	t.Equal(sym.kind, EntryKind.Symlink)
+	t.Equal(sym.mode, 0o777)
+	t.Equal(sym.linkname, "v0.1.0")
+	t.Equal(sym.kind.ToString(), "Symlink")
+
+	// Struct literal default field independence
+	let e1 = Entry{ path: "a.bin" }
+	let e2 = Entry{ path: "b.bin" }
+	e1.data.Push(0x42 as U8)
+	t.Equal(e1.data.Len(), 1)
+	t.Equal(e2.data.Len(), 0)
+
+	// Empty archive encodes to two 512-byte zero blocks (1024 bytes)
+	let emptyEntries: List[Entry] = []
+	let encodedEmpty = MustEncode(t, emptyEntries)
+	t.Equal(encodedEmpty.Len(), 1024)
+	t.Equal(MustDecode(t, encodedEmpty).Len(), 0)
+
+	let zeroBytes: List[U8] = []
+	t.Equal(MustDecode(t, zeroBytes).Len(), 0)
+}
+
+@Test
+fun TestMultiEntryBinaryAndBlockBoundaryRoundTrip(t: ^testing.Test) {
+	let full256 = AllByteValues()
+	let exact512 = StringToBytes(RepeatChar(b'X', 512))
+	let over512 = StringToBytes(RepeatChar(b'Y', 513))
+	let emptyPayload: List[U8] = []
+
+	let custom = Entry{
+		path: "pkg/src/main.lin"
+		kind: .Regular
+		mode: 0o750
+		uid: 5000123
+		gid: 1000
+		mtime: 1700000555
+		uname: "linuser"
+		gname: "staff"
+		data: StringToBytes("pub fun Main() -> I64 { 0 }\n")
+	}
+	// > 0o7777777 exercises base-256 positive integer encoding
+
+	let entries: List[Entry] = [Entry.Dir("pkg"), Entry.Dir("pkg/src"), custom, Entry.Bytes("pkg/raw256.bin", full256, 0o600), Entry.Bytes("pkg/exact512.bin", exact512, 0o644), Entry.Bytes("pkg/over512.bin", over512, 0o644), Entry.Bytes("pkg/empty.bin", emptyPayload, 0o644), Entry.Symlink("pkg/current.lin", "src/main.lin")]
+
+	let archive = MustEncode(t, entries)
+	t.Equal(archive.Len() % 512, 0)
+
+	// Verify POSIX ustar\0 + "00" magic on first header
+	t.Equal(archive[257], b'u')
+	t.Equal(archive[258], b's')
+	t.Equal(archive[259], b't')
+	t.Equal(archive[260], b'a')
+	t.Equal(archive[261], b'r')
+	t.Equal(archive[262], 0 as U8)
+	t.Equal(archive[263], b'0')
+	t.Equal(archive[264], b'0')
+
+	// Append extra trailing blocks after the two EOF zero blocks (like GNU 10240-byte tape blocking)
+	let paddedStream: List[U8] = []
+	for b in archive {
+		paddedStream.Push(b)
+	}
+	var extra: I64 = 0
+	for extra < 2048 {
+		paddedStream.Push(0xff as U8)
+		extra += 1
+	}
+
+	let decoded = MustDecode(t, paddedStream)
+	t.Equal(decoded.Len(), 8)
+
+	t.Equal(decoded[0].path, "pkg")
+	t.Equal(decoded[0].kind, EntryKind.Directory)
+	t.Equal(decoded[0].mode, 0o755)
+
+	t.Equal(decoded[2].path, "pkg/src/main.lin")
+	t.Equal(decoded[2].mode, 0o750)
+	t.Equal(decoded[2].uid, 5000123)
+	t.Equal(decoded[2].gid, 1000)
+	t.Equal(decoded[2].mtime, 1700000555)
+	t.Equal(decoded[2].uname, "linuser")
+	t.Equal(decoded[2].gname, "staff")
+	t.Equal(decoded[2].Text(), "pub fun Main() -> I64 { 0 }\n")
+
+	t.Equal(decoded[3].path, "pkg/raw256.bin")
+	t.Equal(decoded[3].mode, 0o600)
+	t.Assert(EqualBytes(decoded[3].data, full256), "0x00..0xFF binary payload must round-trip identically")
+
+	t.Assert(EqualBytes(decoded[4].data, exact512), "exact 512-byte payload must round-trip without extra block")
+	t.Assert(EqualBytes(decoded[5].data, over512), "513-byte payload must round-trip cleanly")
+	t.Equal(decoded[6].Size(), 0)
+
+	t.Equal(decoded[7].kind, EntryKind.Symlink)
+	t.Equal(decoded[7].linkname, "src/main.lin")
+}
+
+@Test
+fun TestLongPathsUstarPrefixAndGnuLongLink(t: ^testing.Test) {
+	// 1. >100-byte splittable path (120 + 1 + 60 = 181 bytes <= 255): must use ustar prefix[155] + name[100]
+	let prefixPart = RepeatChar(b'a', 60) + "/" + RepeatChar(b'b', 59)
+	let namePart = RepeatChar(b'c', 56) + ".txt"
+	let ustarLongPath = prefixPart + "/" + namePart
+	t.Equal(ustarLongPath.Len(), 181)
+
+	let ustarArchive = MustEncode(t, [Entry.File(ustarLongPath, "ustar-split")])
+	// 1 header (512) + 1 data block (512) + 2 zero blocks (1024) = 2048 bytes (no @LongLink header)
+	t.Equal(ustarArchive.Len(), 2048)
+	t.Equal(ustarArchive[156], b'0')
+	let ustarDecoded = MustDecode(t, ustarArchive)
+	t.Equal(ustarDecoded.Len(), 1)
+	t.Equal(ustarDecoded[0].path, ustarLongPath)
+	t.Equal(ustarDecoded[0].Text(), "ustar-split")
+
+	// 2. >100-byte unsplittable single filename (no '/'): must fall back to GNU '././@LongLink' ('L')
+	let unsplittableName = RepeatChar(b'z', 140) + ".dat"
+	let unsplittableArchive = MustEncode(t, [Entry.File(unsplittableName, "unsplittable")])
+	t.Equal(unsplittableArchive[156], b'L')
+	let unsplittableDecoded = MustDecode(t, unsplittableArchive)
+	t.Equal(unsplittableDecoded.Len(), 1)
+	t.Equal(unsplittableDecoded[0].path, unsplittableName)
+	t.Equal(unsplittableDecoded[0].Text(), "unsplittable")
+
+	// 3. >260-byte deep path + >100-byte symlink target: GNU 'L' and 'K' @LongLink headers
+	let veryLongPath = RepeatChar(b'd', 90) + "/" + RepeatChar(b'e', 90) + "/" + RepeatChar(b'f', 90) + "/deep_payload.txt"
+	t.Assert(veryLongPath.Len() > 260, "expected >260-byte path")
+	let veryLongTarget = "../" + RepeatChar(b't', 135) + "/target.txt"
+	t.Assert(veryLongTarget.Len() > 100, "expected >100-byte symlink target")
+
+	let gnuArchive = MustEncode(t, [Entry.File(veryLongPath, "gnu-longlink-ok"), Entry.Symlink("nested/long_symlink", veryLongTarget)])
+	t.Equal(gnuArchive[156], b'L')
+
+	let gnuDecoded = MustDecode(t, gnuArchive)
+	t.Equal(gnuDecoded.Len(), 2)
+	t.Equal(gnuDecoded[0].path, veryLongPath)
+	t.Equal(gnuDecoded[0].Text(), "gnu-longlink-ok")
+	t.Equal(gnuDecoded[1].path, "nested/long_symlink")
+	t.Equal(gnuDecoded[1].kind, EntryKind.Symlink)
+	t.Equal(gnuDecoded[1].linkname, veryLongTarget)
+}
+
+@Test
+fun TestPaxExtendedHeadersAndLegacySignedChecksum(t: ^testing.Test) {
+	let stream: List[U8] = []
+
+	// Global PAX header ('g') setting default uname & gname
+	let globalPaxPayload = StringToBytes(FormatPaxLine("uname", "global-owner") + FormatPaxLine("gname", "global-group"))
+	AppendRawTarRecord(stream, "PaxHeaders/global", b'g', globalPaxPayload)
+
+	// Per-entry PAX header ('x') overriding path (UTF-8 + >100 chars), uid, mtime, and vendor attr
+	let paxLongPath = "归档/目录/" + RepeatChar(b'p', 120) + "/配置=v1.toml"
+	let paxPayload = StringToBytes(FormatPaxLine("path", paxLongPath) + FormatPaxLine("uid", "9876543") + FormatPaxLine("mtime", "1712345678.54321") + FormatPaxLine("LIBARCHIVE.xattr.user.tag", "ignored"))
+	AppendRawTarRecord(stream, "PaxHeaders/entry0", b'x', paxPayload)
+	AppendRawTarRecord(stream, "truncated_placeholder.toml", b'0', StringToBytes("title = \"PAX\"\n"))
+
+	// Per-entry PAX header ('x') overriding symlink linkpath and unsetting global uname back to ustar header
+	let paxSymTarget = "sub/" + RepeatChar(b'l', 115) + "/real.toml"
+	let paxSymPayload = StringToBytes(FormatPaxLine("path", "links/pax_link") + FormatPaxLine("linkpath", paxSymTarget) + FormatPaxLine("uname", ""))
+	AppendRawTarRecord(stream, "PaxHeaders/entry1", b'x', paxSymPayload)
+	let symHdr = NewZeroBlock()
+	WriteStringField(symHdr, 0, 100, "short_link")
+	_ = WriteNumericField(symHdr, 100, 8, 0o777)
+	_ = WriteNumericField(symHdr, 124, 12, 0)
+	symHdr.Set(156, b'2')
+	WriteStringField(symHdr, 157, 100, "placeholder")
+	WriteStringField(symHdr, 257, 6, "ustar")
+	symHdr.Set(262, 0 as U8)
+	symHdr.Set(263, b'0')
+	symHdr.Set(264, b'0')
+	WriteStringField(symHdr, 265, 32, "header-user")
+	FinalizeHeaderChecksum(symHdr)
+	for b in symHdr {
+		stream.Push(b)
+	}
+
+	// Legacy signed-byte checksum header with non-ASCII UTF-8 bytes >= 0x80
+	let signedHdr = NewZeroBlock()
+	WriteStringField(signedHdr, 0, 100, "中文文件.txt")
+	_ = WriteNumericField(signedHdr, 100, 8, 0o644)
+	_ = WriteNumericField(signedHdr, 124, 12, 5)
+	signedHdr.Set(156, b'0')
+	var ci: I64 = 148
+	for ci < 156 {
+		signedHdr.Set(ci, b' ')
+		ci += 1
+	}
+	var signedSum: I64 = 0
+	var bi: I64 = 0
+	for bi < 512 {
+		let u = signedHdr[bi] as I64
+		signedSum += if u >= 128 { u - 256 } else { u }
+		bi += 1
+	}
+	var rem = signedSum & 0o777777
+	var oi: I64 = 5
+	for oi >= 0 {
+		signedHdr.Set(148 + oi, (b'0' as I64 + (rem & 7)) as U8)
+		rem = rem >> 3
+		oi -= 1
+	}
+	signedHdr.Set(154, 0 as U8)
+	signedHdr.Set(155, b' ')
+	for b in signedHdr {
+		stream.Push(b)
+	}
+	AppendBytesAndPad512(stream, StringToBytes("hello"))
+
+	// Two EOF zero blocks
+	var z: I64 = 0
+	for z < 1024 {
+		stream.Push(0 as U8)
+		z += 1
+	}
+
+	let decoded = MustDecode(t, stream)
+	t.Equal(decoded.Len(), 3)
+
+	t.Equal(decoded[0].path, paxLongPath)
+	t.Equal(decoded[0].uid, 9876543)
+	t.Equal(decoded[0].mtime, 1712345678)
+	t.Equal(decoded[0].uname, "global-owner")
+	t.Equal(decoded[0].gname, "global-group")
+	t.Equal(decoded[0].Text(), "title = \"PAX\"\n")
+
+	t.Equal(decoded[1].path, "links/pax_link")
+	t.Equal(decoded[1].kind, EntryKind.Symlink)
+	t.Equal(decoded[1].linkname, paxSymTarget)
+	t.Equal(decoded[1].uname, "header-user")
+
+	t.Equal(decoded[2].path, "中文文件.txt")
+	t.Equal(decoded[2].Text(), "hello")
+}
+
+@Test
+fun TestChecksumCorruptionTruncationAndInvalidInputs(t: ^testing.Test) {
+	// Invalid Encode inputs
+	if let .Ok(_) = Encode([Entry.File("", "x")]) {
+		t.Fail("expected error on empty entry path")
+	}
+	if let .Ok(_) = Encode([Entry.File("bad\0name.txt", "x")]) {
+		t.Fail("expected error on embedded NUL in entry path")
+	}
+	if let .Ok(_) = Encode([Entry.Bytes("neg.txt", StringToBytes("x"), -1)]) {
+		t.Fail("expected error on negative mode")
+	}
+	if let .Ok(_) = Encode([Entry.Symlink("broken_link", "")]) {
+		t.Fail("expected error on symlink with empty target")
+	}
+	let badDir = Entry{
+		path: "dir_with_data"
+		kind: .Directory
+		data: StringToBytes("illegal")
+	}
+	if let .Ok(_) = Encode([badDir]) {
+		t.Fail("expected error when non-regular entry carries data")
+	}
+
+	// Corrupted header checksum
+	let valid = MustEncode(t, [Entry.File("notes.txt", "important data")])
+	let corrupted = CloneBytes(valid)
+	corrupted.Set(0, b'X')
+	if let .Ok(_) = Decode(corrupted) {
+		t.Fail("expected checksum mismatch error on mutated header byte")
+	}
+
+	// Truncated header (< 512 bytes)
+	let shortHeader = SliceBytes(valid, 0, 200)
+	if let .Ok(_) = Decode(shortHeader) {
+		t.Fail("expected error on truncated <512-byte header")
+	}
+
+	// Truncated entry payload (header claims 14 bytes, archive ends right after 512-byte header)
+	let noPayload = SliceBytes(valid, 0, 512)
+	if let .Ok(_) = Decode(noPayload) {
+		t.Fail("expected error on missing entry payload")
+	}
+
+	// Truncated entry 512-byte block padding (header + 14 bytes without 498-byte block padding)
+	let unpaddedPayload = SliceBytes(valid, 0, 526)
+	if let .Ok(_) = Decode(unpaddedPayload) {
+		t.Fail("expected error on truncated entry block padding")
+	}
+
+	// Malformed PAX header record
+	let badPaxStream: List[U8] = []
+	AppendRawTarRecord(badPaxStream, "PaxHeaders/bad", b'x', StringToBytes("99 path=too_short\n"))
+	AppendRawTarRecord(badPaxStream, "file.txt", b'0', StringToBytes("hi"))
+	if let .Ok(_) = Decode(badPaxStream) {
+		t.Fail("expected error on out-of-bounds PAX record length")
+	}
+}
+
+@Test
+fun TestPathTraversalSecurityMatrix(t: ^testing.Test) {
+	// Safe relative paths
+	t.Assert(IsSafePath("README.md"))
+	t.Assert(IsSafePath(".gitignore"))
+	t.Assert(IsSafePath("src/tar.lin"))
+	t.Assert(IsSafePath("docs/"))
+	t.Assert(IsSafePath("./nested/sub/file.bin"))
+	t.Assert(IsSafePath("a/..hidden/file..bak"))
+
+	// Unsafe Tar-Slip / Zip-Slip vectors
+	t.Assert(!IsSafePath(""))
+	t.Assert(!IsSafePath("."))
+	t.Assert(!IsSafePath("./"))
+	t.Assert(!IsSafePath("/"))
+	t.Assert(!IsSafePath("/etc/passwd"))
+	t.Assert(!IsSafePath(".."))
+	t.Assert(!IsSafePath("../evil.sh"))
+	t.Assert(!IsSafePath("a/../../evil.sh"))
+	t.Assert(!IsSafePath("a/../b"))
+	t.Assert(!IsSafePath("a/b/.."))
+	t.Assert(!IsSafePath("C:evil.exe"))
+	t.Assert(!IsSafePath("C:/Windows/win.ini"))
+	t.Assert(!IsSafePath("d:../escape"))
+	t.Assert(!IsSafePath("..\\evil.txt"))
+	t.Assert(!IsSafePath("sub\\file.txt"))
+	t.Assert(!IsSafePath("safe\0/../evil"))
+}
+
+@Test
+fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
+	let baseDir = t.TempDir()
+	let archivePath = baseDir + "/bundle.tar"
+	let extractDir = baseDir + "/extracted"
+
+	let binPayload = AllByteValues()
+	let longRelPath = "deep/" + RepeatChar(b's', 95) + "/" + RepeatChar(b'u', 95) + "/" + RepeatChar(b'b', 80) + "/leaf.txt"
+
+	let entries: List[Entry] = [Entry.Dir("assets"), Entry.File("README.md", "# Lin Tar Bundle\n"), Entry.Bytes("assets/bytes.bin", binPayload, 0o600), Entry.File(longRelPath, "deep-leaf-ok"), Entry.Symlink("assets/readme_alias.md", "../README.md")]
+
+	match WriteArchive(archivePath, entries) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WriteArchive failed: " + e)
+	}
+	t.Assert(fs.Exists(archivePath), "archive file must exist on disk")
+
+	let loaded = match ReadArchive(archivePath) {
+		.Ok(es) => es
+		.Err(e) => {
+			t.Fail("ReadArchive failed: " + e)
+			let empty: List[Entry] = []
+			empty
+		}
+	}
+	t.Equal(loaded.Len(), 5)
+	t.Assert(EqualBytes(loaded[2].data, binPayload), "disk round-trip must preserve all 0x00..0xFF bytes")
+	t.Equal(loaded[3].path, longRelPath)
+
+	// ReadArchive error cases
+	if let .Ok(_) = ReadArchive(baseDir + "/does_not_exist.tar") {
+		t.Fail("expected error when reading missing archive file")
+	}
+	if let .Ok(_) = ReadArchive(baseDir) {
+		t.Fail("expected error when reading directory as archive")
+	}
+
+	// Safe ExtractToDir
+	let rawArchive = MustEncode(t, entries)
+	let count = match ExtractToDir(rawArchive, extractDir) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("ExtractToDir failed: " + e)
+			0
+		}
+	}
+	t.Equal(count, 5)
+	t.Assert(fs.IsDirectory(extractDir + "/assets"))
+	t.Equal(fs.ReadText(extractDir + "/README.md"), "# Lin Tar Bundle\n")
+	t.Equal(fs.ReadText(extractDir + "/assets/readme_alias.md"), "# Lin Tar Bundle\n")
+	t.Equal(fs.ReadText(extractDir + "/" + longRelPath), "deep-leaf-ok")
+
+	// Verify binary 0x00..0xFF extracted file byte-for-byte via fs.File
+	var binFh = match fs.File.Open(extractDir + "/assets/bytes.bin", "rb") {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("open extracted binary file failed: " + e)
+			return
+		}
+	}
+	defer binFh.Close()
+	let extractedBinStr = match binFh.ReadAll() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("read extracted binary file failed: " + e)
+			""
+		}
+	}
+	t.Assert(EqualBytes(StringToBytes(extractedBinStr), binPayload), "extracted binary file must match 0x00..0xFF")
+
+	// Reject Tar-Slip ../evil and ensure atomic pre-flight (no partial files written!)
+	let slipDir = baseDir + "/slip_target/sub"
+	let evilArchive = MustEncode(t, [Entry.File("innocent.txt", "bait"), Entry.File("../escaped.txt", "pwned")])
+	if let .Ok(_) = ExtractToDir(evilArchive, slipDir) {
+		t.Fail("expected ExtractToDir to reject ../escaped.txt")
+	}
+	t.Assert(!fs.Exists(baseDir + "/slip_target/escaped.txt"), "escaped file must never be written")
+	t.Assert(!fs.Exists(slipDir + "/innocent.txt"), "pre-flight check must prevent partial extraction")
+
+	// Reject escaping symlinks (absolute, relative '..', and 2-hop symlink chain)
+	let absSymArchive = MustEncode(t, [Entry.Symlink("leak", "/etc/passwd")])
+	if let .Ok(_) = ExtractToDir(absSymArchive, baseDir + "/sym1") {
+		t.Fail("expected ExtractToDir to reject absolute symlink")
+	}
+
+	let relSymArchive = MustEncode(t, [Entry.Symlink("nested/leak", "../../outside.txt")])
+	if let .Ok(_) = ExtractToDir(relSymArchive, baseDir + "/sym2") {
+		t.Fail("expected ExtractToDir to reject relative symlink escaping destDir")
+	}
+
+	let chainSymArchive = MustEncode(t, [Entry.Symlink("a/hop", ".."), Entry.Symlink("a/hop/escape", "../outside.txt")])
+	if let .Ok(_) = ExtractToDir(chainSymArchive, baseDir + "/sym3") {
+		t.Fail("expected ExtractToDir to reject 2-hop symlink chain escape")
+	}
+
+	let traverseSymArchive = MustEncode(t, [Entry.Dir("real"), Entry.Symlink("alias_dir", "real"), Entry.File("alias_dir/inside.txt", "blocked")])
+	if let .Ok(_) = ExtractToDir(traverseSymArchive, baseDir + "/sym4") {
+		t.Fail("expected ExtractToDir to reject writing file through symlink component")
+	}
+
+	let conflictSymArchive = MustEncode(t, [Entry.File("existing.txt", "first"), Entry.Symlink("existing.txt", "other.txt")])
+	if let .Ok(_) = ExtractToDir(conflictSymArchive, baseDir + "/sym5") {
+		t.Fail("expected ExtractToDir to reject symlink overwriting existing regular file")
+	}
+}
+
+@Test
+fun TestPaxSizeOverrideV7DirAndDanglingExtendedHeaderErrors(t: ^testing.Test) {
+	// PAX 'x' size override when ustar header size field is 0 + V7 legacy directory (typeflag '\0' + trailing '/')
+	let stream: List[U8] = []
+	let paxPayload = StringToBytes(FormatPaxLine("size", "11"))
+	AppendRawTarRecord(stream, "PaxHeaders/sz", b'x', paxPayload)
+
+	let zeroSizeHdr = NewZeroBlock()
+	WriteStringField(zeroSizeHdr, 0, 100, "pax_sized.txt")
+	_ = WriteNumericField(zeroSizeHdr, 100, 8, 0o644)
+	_ = WriteNumericField(zeroSizeHdr, 124, 12, 0)
+	zeroSizeHdr.Set(156, b'0')
+	WriteStringField(zeroSizeHdr, 257, 6, "ustar")
+	zeroSizeHdr.Set(262, 0 as U8)
+	zeroSizeHdr.Set(263, b'0')
+	zeroSizeHdr.Set(264, b'0')
+	FinalizeHeaderChecksum(zeroSizeHdr)
+	for b in zeroSizeHdr {
+		stream.Push(b)
+	}
+	AppendBytesAndPad512(stream, StringToBytes("pax-payload"))
+
+	// Legacy V7 header (no ustar magic, typeflag = '\0', trailing '/' and size = 0 -> Directory)
+	let v7DirHdr = NewZeroBlock()
+	WriteStringField(v7DirHdr, 0, 100, "legacy_dir/")
+	_ = WriteNumericField(v7DirHdr, 100, 8, 0o755)
+	_ = WriteNumericField(v7DirHdr, 124, 12, 0)
+	v7DirHdr.Set(156, 0 as U8)
+	FinalizeHeaderChecksum(v7DirHdr)
+	for b in v7DirHdr {
+		stream.Push(b)
+	}
+
+	var z: I64 = 0
+	for z < 1024 {
+		stream.Push(0 as U8)
+		z += 1
+	}
+
+	let decoded = MustDecode(t, stream)
+	t.Equal(decoded.Len(), 2)
+	t.Equal(decoded[0].path, "pax_sized.txt")
+	t.Equal(decoded[0].Text(), "pax-payload")
+	t.Equal(decoded[1].path, "legacy_dir/")
+	t.Equal(decoded[1].kind, EntryKind.Directory)
+
+	// Dangling GNU 'L' extended header immediately followed by EOF zero blocks -> error
+	let dangling: List[U8] = []
+	AppendRawTarRecord(dangling, "././@LongLink", b'L', StringToBytes("orphan_long_name\0"))
+	var dz: I64 = 0
+	for dz < 1024 {
+		dangling.Push(0 as U8)
+		dz += 1
+	}
+	if let .Ok(_) = Decode(dangling) {
+		t.Fail("expected error on dangling GNU @LongLink header before EOF")
+	}
+
+	// Unsupported special device typeflag ('3' character device) -> error
+	let charDev: List[U8] = []
+	AppendRawTarRecord(charDev, "dev/null", b'3', [])
+	var cz: I64 = 0
+	for cz < 1024 {
+		charDev.Push(0 as U8)
+		cz += 1
+	}
+	if let .Ok(_) = Decode(charDev) {
+		t.Fail("expected error on unsupported character device typeflag")
+	}
+}
