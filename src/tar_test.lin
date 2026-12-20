@@ -45,6 +45,16 @@ fun MustDecode(t: ^testing.Test, raw: List[U8]) -> List[Entry] {
 	}
 }
 
+fun MustReadText(t: ^testing.Test, path: String) -> String {
+	match fs.ReadText(path) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ReadText failed: " + e.ToString())
+			""
+		}
+	}
+}
+
 fun FormatPaxLine(key: String, val: String) -> String {
 	// Record format: "<len> <key>=<val>\n"
 	let body = " " + key + "=" + val + "\n"
@@ -434,6 +444,7 @@ fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 	t.Assert(fs.Exists(archivePath), "archive file must exist on disk")
 
 	let loaded = match ReadArchive(archivePath) {
+
 		.Ok(es) => es
 		.Err(e) => {
 			t.Fail("ReadArchive failed: " + e)
@@ -441,6 +452,7 @@ fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 			empty
 		}
 	}
+
 	t.Equal(loaded.Len(), 5)
 	t.Assert(EqualBytes(loaded[2].data, binPayload), "disk round-trip must preserve all 0x00..0xFF bytes")
 	t.Equal(loaded[3].path, longRelPath)
@@ -464,15 +476,15 @@ fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 	}
 	t.Equal(count, 5)
 	t.Assert(fs.IsDirectory(extractDir + "/assets"))
-	t.Equal(fs.ReadText(extractDir + "/README.md"), "# Lin Tar Bundle\n")
-	t.Equal(fs.ReadText(extractDir + "/assets/readme_alias.md"), "# Lin Tar Bundle\n")
-	t.Equal(fs.ReadText(extractDir + "/" + longRelPath), "deep-leaf-ok")
+	t.Equal(MustReadText(t, extractDir + "/README.md"), "# Lin Tar Bundle\n")
+	t.Equal(MustReadText(t, extractDir + "/assets/readme_alias.md"), "# Lin Tar Bundle\n")
+	t.Equal(MustReadText(t, extractDir + "/" + longRelPath), "deep-leaf-ok")
 
 	// Verify binary 0x00..0xFF extracted file byte-for-byte via fs.File
-	var binFh = match fs.File.Open(extractDir + "/assets/bytes.bin", "rb") {
+	var binFh = match fs.File.Open(extractDir + "/assets/bytes.bin") {
 		.Ok(f) => f
 		.Err(e) => {
-			t.Fail("open extracted binary file failed: " + e)
+			t.Fail("open extracted binary file failed: " + e.ToString())
 			return
 		}
 	}
@@ -480,7 +492,7 @@ fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 	let extractedBinStr = match binFh.ReadAll() {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail("read extracted binary file failed: " + e)
+			t.Fail("read extracted binary file failed: " + e.ToString())
 			""
 		}
 	}

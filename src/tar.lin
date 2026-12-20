@@ -953,8 +953,8 @@ pub fun WriteArchive(tarPath: String, entries: List[Entry]) -> Unit ! String {
 		return .Err("tar: invalid archive file path")
 	}
 	let bytes = try Encode(entries)
-	if !fs.WriteBytes(tarPath, bytes) {
-		return .Err("tar: failed to write archive file: " + tarPath)
+	if let .Err(e) = fs.WriteBytes(tarPath, bytes) {
+		return .Err("tar: failed to write archive file: " + tarPath + ": " + e.ToString())
 	}
 	.Ok(.())
 }
@@ -967,14 +967,14 @@ pub fun ReadArchive(tarPath: String) -> List[Entry] ! String {
 	if fs.IsDirectory(tarPath) {
 		return .Err("tar: archive path is a directory: " + tarPath)
 	}
-	var fh = match fs.File.Open(tarPath, "rb") {
+	var fh = match fs.File.Open(tarPath) {
 		.Ok(f) => f
-		.Err(e) => return .Err("tar: " + e)
+		.Err(e) => return .Err("tar: " + e.ToString())
 	}
 	defer fh.Close()
 	let raw = match fh.ReadAll() {
 		.Ok(s) => s
-		.Err(e) => return .Err("tar: " + e)
+		.Err(e) => return .Err("tar: " + e.ToString())
 	}
 	Decode(StringToBytes(raw))
 }
@@ -1041,8 +1041,8 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 		}
 	}
 
-	if !fs.EnsureDir(destDir) {
-		return .Err("tar: failed to create destination directory: " + destDir)
+	if let .Err(e) = fs.EnsureDir(destDir) {
+		return .Err("tar: failed to create destination directory: " + destDir + ": " + e.ToString())
 	}
 
 	var count: I64 = 0
@@ -1055,28 +1055,28 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 
 		if parentRel.Len() > 0 {
 			let fullParent = JoinDestPath(destDir, parentRel)
-			if !fs.EnsureDir(fullParent) {
-				return .Err("tar: failed to create parent directory: " + fullParent)
+			if let .Err(e) = fs.EnsureDir(fullParent) {
+				return .Err("tar: failed to create parent directory: " + fullParent + ": " + e.ToString())
 			}
 		}
 
 		match entry.kind {
 			.Directory => {
-				if !fs.EnsureDir(fullPath) {
-					return .Err("tar: failed to create directory: " + fullPath)
+				if let .Err(e) = fs.EnsureDir(fullPath) {
+					return .Err("tar: failed to create directory: " + fullPath + ": " + e.ToString())
 				}
 			}
 			.Regular => {
-				if !fs.WriteBytes(fullPath, entry.data) {
-					return .Err("tar: failed to write regular file: " + fullPath)
+				if let .Err(e) = fs.WriteBytes(fullPath, entry.data) {
+					return .Err("tar: failed to write regular file: " + fullPath + ": " + e.ToString())
 				}
 			}
 			.Symlink => {
 				let segs = CleanSafeSegments(entry.path)
 				let resolvedRel = try ResolveSymlinkWithinRoot(ParentSegmentsOf(segs), entry.linkname, knownSymlinks, 0)
 				if let .Some(targetBytes) = regularPayloads.Get(resolvedRel) {
-					if !fs.WriteBytes(fullPath, targetBytes) {
-						return .Err("tar: failed to materialize symlink target: " + fullPath)
+					if let .Err(e) = fs.WriteBytes(fullPath, targetBytes) {
+						return .Err("tar: failed to materialize symlink target: " + fullPath + ": " + e.ToString())
 					}
 				}
 			}
