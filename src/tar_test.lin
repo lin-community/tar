@@ -708,3 +708,213 @@ fun TestBulkAppendBlockPaddingLargePayload(t: ^testing.Test) {
 	t.Equal(dec[0].path, "large.bin")
 	t.Assert(EqualBytes(dec[0].data, payload), "large multi-block payload must round-trip")
 }
+
+@Test
+fun TestPaxRecordLengthAndSizeValidationBoundaries(t: ^testing.Test) {
+	// Self-inclusive PAX record length: "<len> <key>=<value>\n"
+	let rec1 = FormatPaxLine("a", "b")
+	t.Equal(rec1, "6 a=b\n")
+	t.Equal(rec1.Len(), 6)
+
+	// Cross the 1->2 digit and 2->3 digit length boundaries
+	let body2 = " path=" + RepeatChar(b'x', 85) + "\n"
+	let rec2 = FormatPaxLine("path", RepeatChar(b'x', 85))
+	t.Equal(rec2, "94" + body2)
+	t.Equal(rec2.Len(), 94)
+
+	let longVal = RepeatChar(b'y', 990)
+	let rec3 = FormatPaxLine("path", longVal)
+	// Verify the emitted length field is self-consistent and includes itself
+	var parsedLen: I64 = 0
+	var pi: I64 = 0
+	for pi < rec3.Len() && rec3.ByteAt(pi) != b' ' {
+		parsedLen = parsedLen * 10 + (rec3.ByteAt(pi) - b'0') as I64
+		pi += 1
+	}
+	t.Equal(parsedLen, rec3.Len())
+	t.Assert(rec3.Len() >= 1000, "expected 4-digit PAX length")
+
+	// Valid PAX: long path + long linkpath + size override > 512 boundary + unknown keys
+	let longPath = "deep/" + RepeatChar(b'p', 230) + "/leaf.txt"
+	let longTarget = "../" + RepeatChar(b't', 160) + "/target.txt"
+	let payloadText = RepeatChar(b'Z', 700)
+	let stream: List[U8] = []
+	let paxPayload = StringToBytes(FormatPaxLine("path", longPath) + FormatPaxLine("linkpath", longTarget) + FormatPaxLine("size", "700") + FormatPaxLine("SCHILY.xattr.user.note", "unknown-key"))
+	AppendRawTarRecord(stream, "PaxHeaders/long", b'x', paxPayload)
+	let hdr = NewZeroBlock()
+	WriteStringField(hdr, 0, 100, "placeholder.txt")
+	_ = WriteNumericField(hdr, 100, 8, 0o644)
+	_ = WriteNumericField(hdr, 124, 12, 0)
+	hdr.Set(156, b'0')
+	WriteStringField(hdr, 157, 100, "old_target")
+	WriteStringField(hdr, 257, 6, "ustar")
+	hdr.Set(262, 0 as U8)
+	hdr.Set(263, b'0')
+	hdr.Set(264, b'0')
+	FinalizeHeaderChecksum(hdr)
+	for b in hdr {
+		stream.Push(b)
+	}
+	AppendBytesAndPad512(stream, StringToBytes(payloadText))
+	var z: I64 = 0
+	for z < 1024 {
+		stream.Push(0 as U8)
+		z += 1
+	}
+	let decoded = MustDecode(t, stream)
+	t.Equal(decoded.Len(), 1)
+	t.Equal(decoded[0].path, longPath)
+	t.Equal(decoded[0].linkname, longTarget)
+	t.Equal(decoded[0].Size(), 700)
+	t.Equal(decoded[0].Text(), payloadText)
+
+	// Global PAX size applies to following entries; empty per-entry size resets to ustar header size
+	let s2: List[U8] = []
+	let globalPayload = StringToBytes(FormatPaxLine("size", "3") + FormatPaxLine("uname", "g-user"))
+	AppendRawTarRecord(s2, "PaxHeaders/g", b'g', globalPayload)
+	AppendRawTarRecord(s2, "global_sized.txt", b'0', StringToBytes("abc"))
+	// Per-entry x overrides global size to 5
+	let overridePayload = StringToBytes(FormatPaxLine("size", "5"))
+	AppendRawTarRecord(s2, "PaxHeaders/o", b'x', overridePayload)
+	AppendRawTarRecord(s2, "override.txt", b'0', StringToBytes("hello"))
+	// Per-entry x with empty size resets to header size (header size 0, no payload)
+	let resetPayload = StringToBytes(FormatPaxLine("size", ""))
+	AppendRawTarRecord(s2, "PaxHeaders/r", b'x', resetPayload)
+	let resetHdr = NewZeroBlock()
+	WriteStringField(resetHdr, 0, 100, "reset.txt")
+	_ = WriteNumericField(resetHdr, 100, 8, 0o644)
+	_ = WriteNumericField(resetHdr, 124, 12, 0)
+	resetHdr.Set(156, b'0')
+	WriteStringField(resetHdr, 257, 6, "ustar")
+	resetHdr.Set(262, 0 as U8)
+	resetHdr.Set(263, b'0')
+	resetHdr.Set(264, b'0')
+	FinalizeHeaderChecksum(resetHdr)
+	for b in resetHdr {
+		s2.Push(b)
+	}
+	var z2: I64 = 0
+	for z2 < 1024 {
+		s2.Push(0 as U8)
+		z2 += 1
+	}
+	let dec2 = MustDecode(t, s2)
+	t.Equal(dec2.Len(), 3)
+	t.Equal(dec2[0].Text(), "abc")
+	t.Equal(dec2[0].uname, "g-user")
+	t.Equal(dec2[1].Text(), "hello")
+	t.Equal(dec2[2].Size(), 0)
+
+	// Signed negative/fractional PAX mtime is accepted and truncated to seconds
+	let s3: List[U8] = []
+	let mtimePayload = StringToBytes(FormatPaxLine("mtime", "-12.75"))
+	AppendRawTarRecord(s3, "PaxHeaders/m", b'x', mtimePayload)
+	AppendRawTarRecord(s3, "neg_mtime.txt", b'0', [])
+	var z3: I64 = 0
+	for z3 < 1024 {
+		s3.Push(0 as U8)
+		z3 += 1
+	}
+	let dec3 = MustDecode(t, s3)
+	t.Equal(dec3.Len(), 1)
+	t.Equal(dec3[0].mtime, -12)
+}
+
+@Test
+fun TestMalformedPaxSizeAndRecordLengths(t: ^testing.Test) {
+	let badSizes: List[String] = ["abc", "-1", "+5", "12.5", " 5", "5 ", "9223372036854775808", "999999999999999999999999999"]
+	for bad in badSizes {
+		let s: List[U8] = []
+		let payload = StringToBytes(FormatPaxLine("size", bad))
+		AppendRawTarRecord(s, "PaxHeaders/bad", b'x', payload)
+		AppendRawTarRecord(s, "file.txt", b'0', [])
+		var z: I64 = 0
+		for z < 1024 {
+			s.Push(0 as U8)
+			z += 1
+		}
+		match Decode(s) {
+			.Ok(_) => t.Fail("expected error for invalid PAX size: " + bad)
+			.Err(_) => {}
+		}
+
+		// Same invalid size in a global PAX header must also fail
+		let gs: List[U8] = []
+		AppendRawTarRecord(gs, "PaxHeaders/badg", b'g', payload)
+		var gz: I64 = 0
+		for gz < 1024 {
+			gs.Push(0 as U8)
+			gz += 1
+		}
+		match Decode(gs) {
+			.Ok(_) => t.Fail("expected error for invalid global PAX size: " + bad)
+			.Err(_) => {}
+		}
+	}
+
+	// Size at I64 max is syntactically valid but must be rejected as truncated payload, never overflow
+	let maxS: List[U8] = []
+	AppendRawTarRecord(maxS, "PaxHeaders/max", b'x', StringToBytes(FormatPaxLine("size", "9223372036854775807")))
+	AppendRawTarRecord(maxS, "max.txt", b'0', [])
+	var mz: I64 = 0
+	for mz < 1024 {
+		maxS.Push(0 as U8)
+		mz += 1
+	}
+	match Decode(maxS) {
+		.Ok(_) => t.Fail("expected truncated payload error for I64 max PAX size")
+		.Err(e) => t.Assert(e.Contains("truncated"), "expected truncated payload error, got: " + e)
+	}
+
+	// Wildly oversized record length digits must be rejected without integer overflow
+	let bigLenS: List[U8] = []
+	AppendRawTarRecord(bigLenS, "PaxHeaders/overflow", b'x', StringToBytes("999999999999999999999999 path=x\n"))
+	AppendRawTarRecord(bigLenS, "file.txt", b'0', [])
+	var bz: I64 = 0
+	for bz < 1024 {
+		bigLenS.Push(0 as U8)
+		bz += 1
+	}
+	match Decode(bigLenS) {
+		.Ok(_) => t.Fail("expected error for overflowing PAX record length digits")
+		.Err(_) => {}
+	}
+
+	// Record length smaller than minimal "<len> k=v\n" form
+	let tinyS: List[U8] = []
+	AppendRawTarRecord(tinyS, "PaxHeaders/tiny", b'x', StringToBytes("3 a=\n"))
+	AppendRawTarRecord(tinyS, "file.txt", b'0', [])
+	var tz: I64 = 0
+	for tz < 1024 {
+		tinyS.Push(0 as U8)
+		tz += 1
+	}
+	match Decode(tinyS) {
+		.Ok(_) => t.Fail("expected error for too-small PAX record length")
+		.Err(_) => {}
+	}
+
+	// Record missing trailing newline / key=value must fail
+	let noNlS: List[U8] = []
+	AppendRawTarRecord(noNlS, "PaxHeaders/nonl", b'x', StringToBytes("6 path=x"))
+	var nz: I64 = 0
+	for nz < 1024 {
+		noNlS.Push(0 as U8)
+		nz += 1
+	}
+	match Decode(noNlS) {
+		.Ok(_) => t.Fail("expected error for PAX record without trailing newline")
+		.Err(_) => {}
+	}
+	let noEqS: List[U8] = []
+	AppendRawTarRecord(noEqS, "PaxHeaders/noeq", b'x', StringToBytes("7 abcde\n"))
+	var ez: I64 = 0
+	for ez < 1024 {
+		noEqS.Push(0 as U8)
+		ez += 1
+	}
+	match Decode(noEqS) {
+		.Ok(_) => t.Fail("expected error for PAX record missing key=value")
+		.Err(_) => {}
+	}
+}

@@ -540,16 +540,23 @@ fun ParsePaxRecords(payload: List[U8]) -> Map[String, String] ! String {
 			if b < b'0' || b > b'9' {
 				return .Err("tar: invalid length in PAX extended header")
 			}
-			if recLen > MAX_PAX_REC_LEN { return .Err("tar: PAX record length overflow") }
-			recLen = recLen * 10 + (b - b'0') as I64
+			let d = (b - b'0') as I64
+			if recLen > (MAX_PAX_REC_LEN - d) / 10 {
+				return .Err("tar: PAX record length overflow")
+			}
+			recLen = recLen * 10 + d
 			digits += 1
 			pos += 1
 		}
 		if digits == 0 || pos >= payload.Len() || payload[pos] != b' ' {
 			return .Err("tar: malformed PAX extended header record")
 		}
+		// A minimal record is "<digits> k=v\n", i.e. at least digits + 4 bytes.
+		if recLen < digits + 4 {
+			return .Err("tar: PAX extended header record length too small")
+		}
 		let recEnd = recStart + recLen
-		if recLen <= digits + 2 || recEnd > payload.Len() {
+		if recEnd > payload.Len() {
 			return .Err("tar: PAX extended header record out of bounds")
 		}
 		if payload[recEnd - 1] != b'\n' {
@@ -576,28 +583,69 @@ fun ParsePaxRecords(payload: List[U8]) -> Map[String, String] ! String {
 	.Ok(attrs)
 }
 
-fun ParsePaxInt(raw: String) -> ?I64 {
+fun ParsePaxUnsignedInt(raw: String) -> ?I64 {
 	if raw.Len() == 0 { return .None }
-	var end = raw.Len()
+	var acc: I64 = 0
 	var i: I64 = 0
 	for i < raw.Len() {
-		if raw.ByteAt(i) == b'.' {
-			end = i
-			break
-		}
-		i += 1
-	}
-	if end == 0 { return .None }
-	var acc: I64 = 0
-	i = 0
-	for i < end {
 		let b = raw.ByteAt(i)
 		if b < b'0' || b > b'9' { return .None }
-		if acc > 922337203685477580 { return .None }
-		acc = acc * 10 + (b - b'0') as I64
+		let d = (b - b'0') as I64
+		if acc > 922337203685477580 || acc == 922337203685477580 && d > 7 {
+			return .None
+		}
+		acc = acc * 10 + d
 		i += 1
 	}
 	.Some(acc)
+}
+
+fun ParsePaxInt(raw: String) -> ?I64 {
+	if raw.Len() == 0 { return .None }
+	var i: I64 = 0
+	var negative = false
+	let first = raw.ByteAt(0)
+	if first == b'-' {
+		negative = true
+		i = 1
+	} else if first == b'+' {
+		i = 1
+	}
+	let digitStart = i
+	var acc: I64 = 0
+	for i < raw.Len() && raw.ByteAt(i) != b'.' {
+		let b = raw.ByteAt(i)
+		if b < b'0' || b > b'9' { return .None }
+		let d = (b - b'0') as I64
+		if acc > 922337203685477580 || acc == 922337203685477580 && d > 7 {
+			return .None
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	if i == digitStart { return .None }
+	if i < raw.Len() && raw.ByteAt(i) == b'.' {
+		i += 1
+		let fracStart = i
+		for i < raw.Len() {
+			let b = raw.ByteAt(i)
+			if b < b'0' || b > b'9' { return .None }
+			i += 1
+		}
+		if i == fracStart { return .None }
+	}
+	if negative {
+		if acc > 0 { return .Some(-acc) }
+	}
+	.Some(acc)
+}
+
+fun ValidatePaxSizeValue(raw: String) -> Unit ! String {
+	if raw.Len() == 0 { return .Ok(.()) }
+	if let .None = ParsePaxUnsignedInt(raw) {
+		return .Err("tar: invalid PAX size value: " + raw)
+	}
+	.Ok(.())
 }
 
 /// Decodes a tar archive byte stream into a list of `Entry` values (supporting POSIX `ustar` `prefix`, GNU `'L'`/`'K'` long names/links, PAX `'x'`/`'g'` extended headers, and both unsigned and legacy signed header checksums).
@@ -653,8 +701,12 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 		let isMetaHeader = typeFlag == b'L' || typeFlag == b'K' || typeFlag == b'x' || typeFlag == b'X' || typeFlag == b'g'
 		if !isMetaHeader {
 			if let .Some(gSizeStr) = globalPax.Get("size") {
-				if let .Some(v) = ParsePaxInt(gSizeStr) {
-					size = v
+				if gSizeStr.Len() > 0 {
+					if let .Some(v) = ParsePaxUnsignedInt(gSizeStr) {
+						size = v
+					} else {
+						return .Err("tar: invalid global PAX size value")
+					}
 				}
 			}
 			if hasNextPax {
@@ -662,8 +714,10 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 					if pSizeStr.Len() == 0 {
 						size = hdrSize
 					} else {
-						if let .Some(v) = ParsePaxInt(pSizeStr) {
+						if let .Some(v) = ParsePaxUnsignedInt(pSizeStr) {
 							size = v
+						} else {
+							return .Err("tar: invalid PAX size value")
 						}
 					}
 				}
@@ -695,6 +749,9 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 			let parsed = try ParsePaxRecords(payload)
 			for k in parsed.Keys() {
 				if let .Some(v) = parsed.Get(k) {
+					if k == "size" {
+						try ValidatePaxSizeValue(v)
+					}
 					nextPax.Set(k, v)
 				}
 			}
@@ -705,6 +762,9 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 			let parsed = try ParsePaxRecords(payload)
 			for k in parsed.Keys() {
 				if let .Some(v) = parsed.Get(k) {
+					if k == "size" {
+						try ValidatePaxSizeValue(v)
+					}
 					if v.Len() == 0 {
 						_ = globalPax.Delete(k)
 					} else {
@@ -738,12 +798,12 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 			gname = gg
 		}
 		if let .Some(gUidStr) = globalPax.Get("uid") {
-			if let .Some(v) = ParsePaxInt(gUidStr) {
+			if let .Some(v) = ParsePaxUnsignedInt(gUidStr) {
 				uid = v
 			}
 		}
 		if let .Some(gGidStr) = globalPax.Get("gid") {
-			if let .Some(v) = ParsePaxInt(gGidStr) {
+			if let .Some(v) = ParsePaxUnsignedInt(gGidStr) {
 				gid = v
 			}
 		}
@@ -777,7 +837,7 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 				if pUidStr.Len() == 0 {
 					uid = hdrUid
 				} else {
-					if let .Some(v) = ParsePaxInt(pUidStr) {
+					if let .Some(v) = ParsePaxUnsignedInt(pUidStr) {
 						uid = v
 					}
 				}
@@ -786,7 +846,7 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 				if pGidStr.Len() == 0 {
 					gid = hdrGid
 				} else {
-					if let .Some(v) = ParsePaxInt(pGidStr) {
+					if let .Some(v) = ParsePaxUnsignedInt(pGidStr) {
 						gid = v
 					}
 				}
