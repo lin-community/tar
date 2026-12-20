@@ -1,6 +1,7 @@
 //! Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer, and safe filesystem extractor.
 
 import std.fs
+import std.rand
 import std.time
 
 // POSIX.1-1988 ustar 512-byte header layout constants (IEEE Std 1003.1-1988).
@@ -1057,11 +1058,47 @@ fun ResolveSymlinkWithinRoot(baseDirSegs: List[String], target: String, knownSym
 	.Ok(JoinSegments(stack))
 }
 
+fun DirOfPath(path: String) -> String {
+	var i = path.Len() - 1
+	for i >= 0 {
+		if path.ByteAt(i) == b'/' {
+			if i == 0 { return "/" }
+			return path.Slice(0, i)
+		}
+		i -= 1
+	}
+	"."
+}
+
+fun TempArchiveTag() -> String {
+	let bytes = match rand.RandomBytes(8) {
+		.Ok(v) => v
+		.Err(_) => {
+			let empty: List[U8] = []
+			empty
+		}
+	}
+	if bytes.Len() == 0 { return "${time.NowNanos()}" }
+	let hex = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	for b in bytes {
+		let v = b as I64
+		sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+		sb.AppendByte(hex.ByteAt(v & 15))
+	}
+	sb.Build()
+}
+
+// Builds a short, unguessable temporary path in the destination directory so the temp basename
+// does not overflow NAME_MAX when the archive basename is already near the limit.
 fun NewTempArchivePath(tarPath: String) -> String ! String {
-	let stamp = time.NowNanos()
+	let dir = DirOfPath(tarPath)
+	let base = if dir == "/" { "" } else { dir }
+	let tag = TempArchiveTag()
 	var attempt: I64 = 0
 	for attempt < 1000 {
-		let candidate = if attempt == 0 { tarPath + ".tmp." + "${stamp}" } else { tarPath + ".tmp." + "${stamp}." + "${attempt}" }
+		let suffix = if attempt == 0 { tag } else { tag + "-" + "${attempt}" }
+		let candidate = base + "/.tmp.tar-" + suffix
 		if !fs.Exists(candidate) { return .Ok(candidate) }
 		attempt += 1
 	}

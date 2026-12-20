@@ -100,7 +100,7 @@ fun CountTempFilesIn(t: ^testing.Test, dir: String) -> I64 {
 	}
 	var count: I64 = 0
 	for name in names {
-		if name.Contains(".tmp.") {
+		if name.Contains(".tmp.") || name.Contains(".tmp.tar-") {
 			count += 1
 		}
 	}
@@ -935,6 +935,35 @@ fun TestMalformedPaxSizeAndRecordLengths(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected error for PAX record missing key=value")
 		.Err(_) => {}
 	}
+}
+
+@Test
+fun TestWriteArchiveLongBasenameTempPath(t: ^testing.Test) {
+	let baseDir = t.TempDir()
+	var name = ""
+	var i = 0
+	for i < 240 {
+		name = name + "a"
+		i += 1
+	}
+	let archivePath = baseDir + "/" + name + ".tar"
+	let entries: List[Entry] = [Entry.File("long.txt", "long-name")]
+	match WriteArchive(archivePath, entries) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("WriteArchive with near-NAME_MAX basename failed: " + e)
+			return
+		}
+	}
+	match ReadArchive(archivePath) {
+		.Ok(es) => {
+			t.Equal(es.Len(), 1)
+			t.Equal(es[0].path, "long.txt")
+			t.Equal(es[0].Text(), "long-name")
+		}
+		.Err(e) => t.Fail("ReadArchive with long basename failed: " + e)
+	}
+	t.Equal(CountTempFilesIn(t, baseDir), 0)
 }
 
 @Test
