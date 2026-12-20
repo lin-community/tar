@@ -1,6 +1,6 @@
 [package]
 name = "tar"
-version = "0.1.4"
+version = "0.1.5"
 lin = ">=0.19.1"
 entry = "src"
 description = "Pure-Lin POSIX ustar and GNU/PAX-compatible tar archive reader, writer, and safe filesystem extractor."
