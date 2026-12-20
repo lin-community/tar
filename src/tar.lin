@@ -1,7 +1,9 @@
 //! Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer, and safe filesystem extractor.
 
 import std.fs
+import std.os
 import std.rand
+import std.strings
 import std.time
 
 // POSIX.1-1988 ustar 512-byte header layout constants (IEEE Std 1003.1-1988).
@@ -1070,6 +1072,72 @@ fun DirOfPath(path: String) -> String {
 	"."
 }
 
+// Adapts a path to the Windows extended-length namespace (`\\?\`) so std.fs
+// operations can handle paths deeper than the legacy MAX_PATH (260) limit.
+// On non-Windows targets this is the identity function.
+@When(BuildTarget.OS == .Windows)
+fun WinExtendedPath(path: String) -> String {
+	let norm = path.Replace("/", "\\")
+	if norm.StartsWith("\\\\?\\") { return norm }
+	let abs = if norm.Len() >= 2 && norm.ByteAt(1) == b':' {
+		norm
+	} else if norm.StartsWith("\\\\") {
+		norm
+	} else {
+		let cwd = match os.Cwd() {
+			.Ok(c) => c.Replace("/", "\\")
+			.Err(_) => return norm
+		}
+		if norm.StartsWith("\\") {
+			if cwd.Len() >= 2 && cwd.ByteAt(1) == b':' {
+				cwd.Slice(0, 2) + norm
+			} else {
+				cwd + norm
+			}
+		} else if cwd.EndsWith("\\") {
+			cwd + norm
+		} else {
+			cwd + "\\" + norm
+		}
+	}
+	let isUnc = abs.StartsWith("\\\\")
+	let out: List[String] = []
+	for seg in abs.Split("\\") {
+		if seg.Len() == 0 || seg == "." { continue }
+		if seg == ".." {
+			if out.Len() > 1 {
+				_ = out.Pop()
+			}
+		} else {
+			out.Push(seg)
+		}
+	}
+	let sb = StringBuilder.New()
+	if isUnc {
+		sb.Append("\\\\?\\UNC\\")
+	} else {
+		sb.Append("\\\\?\\")
+	}
+	var i: I64 = 0
+	for i < out.Len() {
+		if i > 0 {
+			sb.AppendByte(b'\\')
+		}
+		sb.Append(out[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+@When(BuildTarget.OS != .Windows)
+fun WinExtendedPath(path: String) -> String {
+	path
+}
+
+fun FsPath(path: String) -> String {
+	WinExtendedPath(path)
+}
+
 fun TempArchiveTag() -> String {
 	let bytes = match rand.RandomBytes(8) {
 		.Ok(v) => v
@@ -1099,7 +1167,7 @@ fun NewTempArchivePath(tarPath: String) -> String ! String {
 	for attempt < 1000 {
 		let suffix = if attempt == 0 { tag } else { tag + "-" + "${attempt}" }
 		let candidate = base + "/.tmp.tar-" + suffix
-		if !fs.Exists(candidate) { return .Ok(candidate) }
+		if !fs.Exists(FsPath(candidate)) { return .Ok(candidate) }
 		attempt += 1
 	}
 	.Err("tar: unable to allocate temporary archive path for: " + tarPath)
@@ -1117,12 +1185,12 @@ pub fun WriteArchive(tarPath: String, entries: List[Entry]) -> Unit ! String {
 	}
 	let bytes = try Encode(entries)
 	let tempPath = try NewTempArchivePath(tarPath)
-	if let .Err(e) = fs.WriteBytes(tempPath, bytes) {
-		_ = fs.Remove(tempPath)
+	if let .Err(e) = fs.WriteBytes(FsPath(tempPath), bytes) {
+		_ = fs.Remove(FsPath(tempPath))
 		return .Err("tar: failed to write archive file: " + tarPath + ": " + e.ToString())
 	}
-	if let .Err(e) = fs.Rename(tempPath, tarPath) {
-		_ = fs.Remove(tempPath)
+	if let .Err(e) = fs.Rename(FsPath(tempPath), FsPath(tarPath)) {
+		_ = fs.Remove(FsPath(tempPath))
 		return .Err("tar: failed to replace archive file: " + tarPath + ": " + e.ToString())
 	}
 	.Ok(.())
@@ -1133,10 +1201,10 @@ pub fun ReadArchive(tarPath: String) -> List[Entry] ! String {
 	if tarPath.Len() == 0 || ContainsNul(tarPath) {
 		return .Err("tar: invalid archive file path")
 	}
-	if fs.IsDirectory(tarPath) {
+	if fs.IsDirectory(FsPath(tarPath)) {
 		return .Err("tar: archive path is a directory: " + tarPath)
 	}
-	var fh = match fs.File.Open(tarPath) {
+	var fh = match fs.File.Open(FsPath(tarPath)) {
 		.Ok(f) => f
 		.Err(e) => return .Err("tar: " + e.ToString())
 	}
@@ -1210,7 +1278,7 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 		}
 	}
 
-	if let .Err(e) = fs.EnsureDir(destDir) {
+	if let .Err(e) = fs.EnsureDir(FsPath(destDir)) {
 		return .Err("tar: failed to create destination directory: " + destDir + ": " + e.ToString())
 	}
 
@@ -1224,19 +1292,19 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 
 		if parentRel.Len() > 0 {
 			let fullParent = JoinDestPath(destDir, parentRel)
-			if let .Err(e) = fs.EnsureDir(fullParent) {
+			if let .Err(e) = fs.EnsureDir(FsPath(fullParent)) {
 				return .Err("tar: failed to create parent directory: " + fullParent + ": " + e.ToString())
 			}
 		}
 
 		match entry.kind {
 			.Directory => {
-				if let .Err(e) = fs.EnsureDir(fullPath) {
+				if let .Err(e) = fs.EnsureDir(FsPath(fullPath)) {
 					return .Err("tar: failed to create directory: " + fullPath + ": " + e.ToString())
 				}
 			}
 			.Regular => {
-				if let .Err(e) = fs.WriteBytes(fullPath, entry.data) {
+				if let .Err(e) = fs.WriteBytes(FsPath(fullPath), entry.data) {
 					return .Err("tar: failed to write regular file: " + fullPath + ": " + e.ToString())
 				}
 			}
@@ -1244,7 +1312,7 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 				let segs = CleanSafeSegments(entry.path)
 				let resolvedRel = try ResolveSymlinkWithinRoot(ParentSegmentsOf(segs), entry.linkname, knownSymlinks, 0)
 				if let .Some(targetBytes) = regularPayloads.Get(resolvedRel) {
-					if let .Err(e) = fs.WriteBytes(fullPath, targetBytes) {
+					if let .Err(e) = fs.WriteBytes(FsPath(fullPath), targetBytes) {
 						return .Err("tar: failed to materialize symlink target: " + fullPath + ": " + e.ToString())
 					}
 				}
