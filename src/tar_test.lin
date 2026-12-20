@@ -444,7 +444,6 @@ fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 	t.Assert(fs.Exists(archivePath), "archive file must exist on disk")
 
 	let loaded = match ReadArchive(archivePath) {
-
 		.Ok(es) => es
 		.Err(e) => {
 			t.Fail("ReadArchive failed: " + e)
@@ -664,7 +663,6 @@ fun BenchTarEncodeAndDecode(b: ^testing.Bench) {
 	}
 
 	b.Run("encode_16x4k", (sb) => {
-
 		sb.SetBytes(encoded.Len())
 		sb.Iter(() => {
 			match Encode(entries) {
@@ -676,7 +674,6 @@ fun BenchTarEncodeAndDecode(b: ^testing.Bench) {
 	})
 
 	b.Run("decode_16x4k", (sb) => {
-
 		sb.SetBytes(encoded.Len())
 		sb.Iter(() => {
 			match Decode(encoded) {
@@ -686,4 +683,28 @@ fun BenchTarEncodeAndDecode(b: ^testing.Bench) {
 			}
 		})
 	})
+}
+
+@Test
+fun TestBulkAppendBlockPaddingLargePayload(t: ^testing.Test) {
+	let n: I64 = 5000
+	let payload: List[U8] = []
+	var i: I64 = 0
+	for i < n {
+		payload.Push((i * 13 + 5 & 0xFF) as U8)
+		i += 1
+	}
+	let raw = MustEncode(t, [Entry.Bytes("large.bin", payload, 0o600)])
+	// 1 header block + ceil(5000/512)=10 data blocks + 2 EOF blocks
+	t.Equal(raw.Len(), (1 + 10 + 2) * 512)
+	t.Equal(raw[156], b'0')
+	var pad: I64 = n
+	for pad < 10 * 512 {
+		t.Equal(raw[512 + pad], 0 as U8)
+		pad += 1
+	}
+	let dec = MustDecode(t, raw)
+	t.Equal(dec.Len(), 1)
+	t.Equal(dec[0].path, "large.bin")
+	t.Assert(EqualBytes(dec[0].data, payload), "large multi-block payload must round-trip")
 }

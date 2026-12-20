@@ -10,6 +10,11 @@ Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer,
 - **Tar-Slip & Symlink Escape Protection**: `IsSafePath` and `ExtractToDir` perform pre-flight validation rejecting empty paths, NUL bytes, leading `/`, backslashes, Windows drive prefixes (`C:`), any `..` segment, and symlinks or symlink chains escaping `destDir`.
 - **Filesystem Helpers**: `WriteArchive`, `ReadArchive`, and `ExtractToDir` operating directly on raw binary `List[U8]` payloads (safe for `0x00..0xFF` bytes).
 
+## Performance Notes
+
+- `Encode` reuses a single 512-byte header buffer (`hdrBuf`) across entries. Payload and header block appends go through `AppendBytesAndPad512`/`AppendBlock`, which currently copy one byte at a time via `List.Push` because the standard `List[T]` has no reserve/preallocation or bulk-append API (tracked in workspace `LIN_ISSUES.md` `ISSUE-019`).
+- Output bytes, 512-byte padding, GNU long-name headers, and ustar layout are exact and covered by tests/`@Bench` (`lin bench .`); helpers can switch to bulk copy internally later without changing the public API.
+
 ## Installation
 
 ```toml

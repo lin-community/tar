@@ -311,6 +311,9 @@ fun SplitUstarPath(path: String) -> struct(Bool, String, String) {
 	.(false, "", "")
 }
 
+// NOTE(lin): std List[T] has no reserve/preallocation or bulk-append API
+// (see LIN_ISSUES.md ISSUE-019), so payload/block appends below copy byte-by-byte
+// via Push until std exposes a bulk copy API. Archive bytes are unaffected.
 fun AppendBytesAndPad512(out: List[U8], payload: List[U8]) {
 	for b in payload {
 		out.Push(b)
