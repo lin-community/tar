@@ -1,6 +1,7 @@
 //! Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer, and safe filesystem extractor.
 
 import std.fs
+import std.time
 
 // POSIX.1-1988 ustar 512-byte header layout constants (IEEE Std 1003.1-1988).
 const BLOCK_SIZE: I64 = 512
@@ -1056,14 +1057,36 @@ fun ResolveSymlinkWithinRoot(baseDirSegs: List[String], target: String, knownSym
 	.Ok(JoinSegments(stack))
 }
 
+fun NewTempArchivePath(tarPath: String) -> String ! String {
+	let stamp = time.NowNanos()
+	var attempt: I64 = 0
+	for attempt < 1000 {
+		let candidate = if attempt == 0 { tarPath + ".tmp." + "${stamp}" } else { tarPath + ".tmp." + "${stamp}." + "${attempt}" }
+		if !fs.Exists(candidate) { return .Ok(candidate) }
+		attempt += 1
+	}
+	.Err("tar: unable to allocate temporary archive path for: " + tarPath)
+}
+
 /// Encodes `entries` as a POSIX `ustar` archive and writes it atomically to `tarPath`.
+///
+/// The archive bytes are written to a unique temporary file in the same directory as
+/// `tarPath` and then renamed into place, replacing any existing file at `tarPath`.
+/// On any failure the temporary file is removed and an existing destination is left
+/// untouched.
 pub fun WriteArchive(tarPath: String, entries: List[Entry]) -> Unit ! String {
 	if tarPath.Len() == 0 || ContainsNul(tarPath) {
 		return .Err("tar: invalid archive file path")
 	}
 	let bytes = try Encode(entries)
-	if let .Err(e) = fs.WriteBytes(tarPath, bytes) {
+	let tempPath = try NewTempArchivePath(tarPath)
+	if let .Err(e) = fs.WriteBytes(tempPath, bytes) {
+		_ = fs.Remove(tempPath)
 		return .Err("tar: failed to write archive file: " + tarPath + ": " + e.ToString())
+	}
+	if let .Err(e) = fs.Rename(tempPath, tarPath) {
+		_ = fs.Remove(tempPath)
+		return .Err("tar: failed to replace archive file: " + tarPath + ": " + e.ToString())
 	}
 	.Ok(.())
 }

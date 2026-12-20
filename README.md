@@ -8,7 +8,7 @@ Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer,
 - **Automatic Long Path & Link Handling**: Splits paths `> 100` bytes across `ustar` `prefix[155]` + `name[100]` when possible, and automatically falls back to GNU `././@LongLink` (`'L'` / `'K'`) extended headers for paths `> 255` bytes, unsplittable filenames, or long symlink targets.
 - **GNU, PAX & Legacy Decoder (`Decode`)**: Validates 512-byte header checksums (accepting both standard unsigned and legacy signed tar checksums), resolves `ustar` `prefix`, GNU `'L'`/`'K'` long name/link headers, and POSIX.1-2001 PAX `'x'`/`'g'` extended headers (`path`, `linkpath`, `size`, `uid`, `gid`, `mtime`, `uname`, `gname`), validates PAX record lengths and `size` overrides (rejecting malformed, negative, fractional, or overflowing sizes and unknown keys are ignored), stops cleanly on consecutive zero blocks, and rejects truncated payloads.
 - **Tar-Slip & Symlink Escape Protection**: `IsSafePath` and `ExtractToDir` perform pre-flight validation rejecting empty paths, NUL bytes, leading `/`, backslashes, Windows drive prefixes (`C:`), any `..` segment, and symlinks or symlink chains escaping `destDir`.
-- **Filesystem Helpers**: `WriteArchive`, `ReadArchive`, and `ExtractToDir` operating directly on raw binary `List[U8]` payloads (safe for `0x00..0xFF` bytes).
+- **Filesystem Helpers**: `WriteArchive`, `ReadArchive`, and `ExtractToDir` operating directly on raw binary `List[U8]` payloads (safe for `0x00..0xFF` bytes). `WriteArchive` writes to a unique temporary file in the destination directory and atomically renames it into place, cleaning up the temporary file on failure and leaving any existing destination untouched if encoding or writing fails.
 
 ## Performance Notes
 

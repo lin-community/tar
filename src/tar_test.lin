@@ -89,6 +89,24 @@ fun AppendRawTarRecord(out: List[U8], name: String, typeFlag: U8, payload: List[
 	}
 }
 
+fun CountTempFilesIn(t: ^testing.Test, dir: String) -> I64 {
+	let names = match fs.ListEntries(dir) {
+		.Ok(ns) => ns
+		.Err(e) => {
+			t.Fail("ListEntries failed for " + dir + ": " + e.ToString())
+			let empty: List[String] = []
+			empty
+		}
+	}
+	var count: I64 = 0
+	for name in names {
+		if name.Contains(".tmp.") {
+			count += 1
+		}
+	}
+	count
+}
+
 @Test
 fun TestEntryConstructorsAndEmptyArchives(t: ^testing.Test) {
 	let f = Entry.File("hello.txt", "Lin tar!")
@@ -917,4 +935,75 @@ fun TestMalformedPaxSizeAndRecordLengths(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected error for PAX record missing key=value")
 		.Err(_) => {}
 	}
+}
+
+@Test
+fun TestWriteArchiveAtomicReplaceAndCleanup(t: ^testing.Test) {
+	let baseDir = t.TempDir()
+	let archivePath = baseDir + "/atomic.tar"
+
+	let firstEntries: List[Entry] = [Entry.File("v1.txt", "version-one")]
+	match WriteArchive(archivePath, firstEntries) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("initial WriteArchive failed: " + e)
+	}
+	t.Assert(fs.Exists(archivePath), "archive must exist after first write")
+	t.Equal(CountTempFilesIn(t, baseDir), 0)
+
+	// Replacing an existing destination must leave only the new archive content.
+	let secondEntries: List[Entry] = [Entry.File("v2.txt", "version-two")]
+	match WriteArchive(archivePath, secondEntries) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("replacement WriteArchive failed: " + e)
+	}
+	let replaced = match ReadArchive(archivePath) {
+		.Ok(es) => es
+		.Err(e) => {
+			t.Fail("ReadArchive after replacement failed: " + e)
+			let empty: List[Entry] = []
+			empty
+		}
+	}
+	t.Equal(replaced.Len(), 1)
+	t.Equal(replaced[0].path, "v2.txt")
+	t.Equal(replaced[0].Text(), "version-two")
+	t.Equal(CountTempFilesIn(t, baseDir), 0)
+
+	// Encoding validation failure must leave the existing destination unchanged.
+	let invalidEntries: List[Entry] = [Entry.File("bad\0name.txt", "rejected")]
+	if let .Ok(_) = WriteArchive(archivePath, invalidEntries) {
+		t.Fail("expected WriteArchive to reject a NUL-containing entry path")
+	}
+	let afterInvalid = match ReadArchive(archivePath) {
+		.Ok(es) => es
+		.Err(e) => {
+			t.Fail("ReadArchive after failed write failed: " + e)
+			let empty: List[Entry] = []
+			empty
+		}
+	}
+	t.Equal(afterInvalid.Len(), 1)
+	t.Equal(afterInvalid[0].Text(), "version-two")
+	t.Equal(CountTempFilesIn(t, baseDir), 0)
+
+	// Rename failure (destination is a directory) must clean up the temporary file.
+	let dirDest = baseDir + "/dest_is_dir"
+	match fs.EnsureDir(dirDest) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("EnsureDir failed: " + e.ToString())
+	}
+	let dummyEntries: List[Entry] = [Entry.File("d.txt", "d")]
+	if let .Ok(_) = WriteArchive(dirDest, dummyEntries) {
+		t.Fail("expected WriteArchive to fail when destination is a directory")
+	}
+	t.Assert(fs.IsDirectory(dirDest), "directory destination must remain intact")
+	t.Equal(CountTempFilesIn(t, baseDir), 0)
+
+	// Unwritable destination parent must fail cleanly without creating the archive.
+	let missingParent = baseDir + "/missing_dir/nested.tar"
+	if let .Ok(_) = WriteArchive(missingParent, dummyEntries) {
+		t.Fail("expected WriteArchive to fail when parent directory is missing")
+	}
+	t.Assert(!fs.Exists(missingParent), "archive must not exist when parent is missing")
+	t.Equal(CountTempFilesIn(t, baseDir), 0)
 }
