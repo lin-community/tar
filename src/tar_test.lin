@@ -46,7 +46,7 @@ fun MustDecode(t: ^testing.Test, raw: List[U8]) -> List[Entry] {
 }
 
 fun MustReadText(t: ^testing.Test, path: String) -> String {
-	match fs.ReadText(path) {
+	match fs.ReadText(FsPath(path)) {
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("ReadText failed: " + e.ToString())
