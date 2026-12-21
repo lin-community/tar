@@ -47,7 +47,12 @@ const MAX_PAX_REC_LEN: I64 = 100000000
 
 /// Converts the raw bytes of `s` into a `List[U8]`.
 pub fun StringToBytes(s: String) -> List[U8] {
-	byteutil.FromStringBytes(s)
+	let n = s.Len()
+	let out = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(s.Bytes())
+	}
+	out
 }
 
 /// Builds a `String` from raw `bytes`.
@@ -142,7 +147,7 @@ def Entry {
 			path: path
 			kind: .Regular
 			mode: mode
-			data: byteutil.CloneBytes(data)
+			data: CloneBytes(data)
 		}
 	}
 
@@ -172,8 +177,26 @@ def Entry {
 	}
 }
 
+fun CloneBytes(data: List[U8]) -> List[U8] {
+	let n = data.Len()
+	let out = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(data[0..n])
+	}
+	out
+}
+
+fun CopyBytesRange(data: List[U8], start: I64, endExclusive: I64) -> List[U8] {
+	if start < 0 || endExclusive <= start || start >= data.Len() { return [] }
+	let end = if endExclusive > data.Len() { data.Len() } else { endExclusive }
+	let n = end - start
+	let out = List[U8].WithCapacity(n)
+	out.AppendSlice(data[start..end])
+	out
+}
+
 fun NewZeroBlock() -> List[U8] {
-	let blk: List[U8] = []
+	let blk = List[U8].WithCapacity(BLOCK_SIZE)
 	var i: I64 = 0
 	for i < BLOCK_SIZE {
 		blk.Push(0 as U8)
@@ -272,22 +295,63 @@ fun SplitUstarPath(path: String) -> struct(Bool, String, String) {
 	.(false, "", "")
 }
 
-// NOTE(lin): std List[T] has no reserve/preallocation or bulk-append API
-// (see LIN_ISSUES.md ISSUE-019), so payload/block appends below copy byte-by-byte
-// via Push until std exposes a bulk copy API. Archive bytes are unaffected.
-fun AppendBytesAndPad512(out: List[U8], payload: List[U8]) {
-	for b in payload {
-		out.Push(b)
+fun PaddedBlockSize(n: I64) -> I64 ! String {
+	if n < 0 { return .Err("tar: negative payload size") }
+	if n > 0x7fffffffffffffff - (BLOCK_SIZE - 1) {
+		return .Err("tar: archive size overflow")
 	}
-	let rem = payload.Len() % BLOCK_SIZE
-	if rem != 0 {
-		let pad = BLOCK_SIZE - rem
-		var i: I64 = 0
-		for i < pad {
-			out.Push(0 as U8)
-			i += 1
+	.Ok((n + BLOCK_SIZE - 1) / BLOCK_SIZE * BLOCK_SIZE)
+}
+
+fun NulTerminatedLength(n: I64) -> I64 ! String {
+	if n < 0 || n >= 0x7fffffffffffffff {
+		return .Err("tar: archive size overflow")
+	}
+	.Ok(n + 1)
+}
+
+fun CheckedAddSize(total: I64, add: I64) -> I64 ! String {
+	if add < 0 || total > 0x7fffffffffffffff - add {
+		return .Err("tar: archive size overflow")
+	}
+	.Ok(total + add)
+}
+
+fun EstimateEncodedSize(entries: List[Entry]) -> I64 ! String {
+	var total: I64 = BLOCK_SIZE * EOF_ZERO_BLOCKS
+	for entry in entries {
+		if entry.kind == .Symlink && entry.linkname.Len() > HDR_LINKNAME_LEN {
+			let linkBytes = try NulTerminatedLength(entry.linkname.Len())
+			total = try CheckedAddSize(total, BLOCK_SIZE)
+			total = try CheckedAddSize(total, try PaddedBlockSize(linkBytes))
+		}
+		let split = SplitUstarPath(entry.path)
+		if !split.0 {
+			let pathBytes = try NulTerminatedLength(entry.path.Len())
+			total = try CheckedAddSize(total, BLOCK_SIZE)
+			total = try CheckedAddSize(total, try PaddedBlockSize(pathBytes))
+		}
+		total = try CheckedAddSize(total, BLOCK_SIZE)
+		if entry.kind == .Regular && entry.data.Len() > 0 {
+			total = try CheckedAddSize(total, try PaddedBlockSize(entry.data.Len()))
 		}
 	}
+	.Ok(total)
+}
+
+fun AppendPayloadAndPad512(out: List[U8], payload: List[U8], zeroBlock: List[U8]) {
+	let rem = payload.Len() % BLOCK_SIZE
+	let pad = if rem != 0 { BLOCK_SIZE - rem } else { 0 }
+	out.Reserve(payload.Len() + pad)
+	out.AppendAll(payload)
+	if pad > 0 {
+		out.AppendSlice(zeroBlock[0..pad])
+	}
+}
+
+fun AppendBytesAndPad512(out: List[U8], payload: List[U8]) {
+	let zeroBlock = NewZeroBlock()
+	AppendPayloadAndPad512(out, payload, zeroBlock)
 }
 
 fun WriteUstarHeaderInto(hdr: List[U8], name: String, prefix: String, mode: I64, uid: I64, gid: I64, size: I64, mtime: I64, typeFlag: U8, linkname: String, uname: String, gname: String) -> Unit ! String {
@@ -313,26 +377,29 @@ fun WriteUstarHeaderInto(hdr: List[U8], name: String, prefix: String, mode: I64,
 }
 
 fun AppendBlock(out: List[U8], blk: List[U8]) {
-	var i: I64 = 0
-	for i < BLOCK_SIZE {
-		out.Push(blk[i])
-		i += 1
-	}
+	out.Reserve(BLOCK_SIZE)
+	out.AppendSlice(blk[0..BLOCK_SIZE])
 }
 
-fun AppendGnuLongHeader(out: List[U8], hdrBuf: List[U8], typeFlag: U8, text: String) -> Unit ! String {
-	let payload = StringToBytes(text)
+fun AppendGnuLongHeader(out: List[U8], hdrBuf: List[U8], zeroBlock: List[U8], typeFlag: U8, text: String) -> Unit ! String {
+	let n = text.Len()
+	let payload = List[U8].WithCapacity(n + 1)
+	if n > 0 {
+		payload.AppendSlice(text.Bytes())
+	}
 	payload.Push(0 as U8)
 	try WriteUstarHeaderInto(hdrBuf, "././@LongLink", "", DEFAULT_FILE_MODE, 0, 0, payload.Len(), 0, typeFlag, "", "", "")
 	AppendBlock(out, hdrBuf)
-	AppendBytesAndPad512(out, payload)
+	AppendPayloadAndPad512(out, payload, zeroBlock)
 	.Ok(.())
 }
 
 /// Encodes `entries` into a POSIX.1-1988 `ustar` tar byte stream (with automatic `ustar` `prefix` splitting, GNU `././@LongLink` fallback for paths > 255 bytes or unsplittable long names/links, 512-byte block padding, and two 512-byte EOF zero blocks).
 pub fun Encode(entries: List[Entry]) -> List[U8] ! String {
-	let out: List[U8] = []
+	let totalSize = try EstimateEncodedSize(entries)
+	let out = List[U8].WithCapacity(totalSize)
 	let hdrBuf = NewZeroBlock()
+	let zeroBlock = NewZeroBlock()
 	for entry in entries {
 		if entry.path.Len() == 0 { return .Err("tar: entry path cannot be empty") }
 		if ContainsNul(entry.path) { return .Err("tar: entry path contains NUL byte") }
@@ -350,14 +417,14 @@ pub fun Encode(entries: List[Entry]) -> List[U8] ! String {
 		}
 
 		if entry.kind == .Symlink && entry.linkname.Len() > HDR_LINKNAME_LEN {
-			try AppendGnuLongHeader(out, hdrBuf, b'K', entry.linkname)
+			try AppendGnuLongHeader(out, hdrBuf, zeroBlock, b'K', entry.linkname)
 		}
 
 		let split = SplitUstarPath(entry.path)
 		var hdrName = split.2
 		var hdrPrefix = split.1
 		if !split.0 {
-			try AppendGnuLongHeader(out, hdrBuf, b'L', entry.path)
+			try AppendGnuLongHeader(out, hdrBuf, zeroBlock, b'L', entry.path)
 			hdrName = if entry.path.Len() > HDR_NAME_LEN { entry.path.Slice(0, HDR_NAME_LEN) } else { entry.path }
 			hdrPrefix = ""
 		}
@@ -366,16 +433,13 @@ pub fun Encode(entries: List[Entry]) -> List[U8] ! String {
 		try WriteUstarHeaderInto(hdrBuf, hdrName, hdrPrefix, entry.mode, entry.uid, entry.gid, payloadSize, entry.mtime, entry.kind.TypeFlag(), entry.linkname, entry.uname, entry.gname)
 		AppendBlock(out, hdrBuf)
 		if payloadSize > 0 {
-			AppendBytesAndPad512(out, entry.data)
+			AppendPayloadAndPad512(out, entry.data, zeroBlock)
 		}
 	}
 
 	// Two 512-byte zero blocks marking end-of-archive
-	var z: I64 = 0
-	for z < BLOCK_SIZE * EOF_ZERO_BLOCKS {
-		out.Push(0 as U8)
-		z += 1
-	}
+	AppendBlock(out, zeroBlock)
+	AppendBlock(out, zeroBlock)
 	.Ok(out)
 }
 
@@ -690,12 +754,12 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 		if size > archiveBytes.Len() - dataStart {
 			return .Err("tar: truncated entry payload")
 		}
-		let paddedSize = (size + BLOCK_SIZE - 1) / BLOCK_SIZE * BLOCK_SIZE
+		let paddedSize = try PaddedBlockSize(size)
 		if paddedSize > archiveBytes.Len() - dataStart {
 			return .Err("tar: truncated entry block padding")
 		}
 
-		let payload: List[U8] = if size > 0 { byteutil.SliceBytes(archiveBytes, dataStart, dataStart + size) } else { [] }
+		let payload: List[U8] = if size > 0 { CopyBytesRange(archiveBytes, dataStart, dataStart + size) } else { [] }
 		off = dataStart + paddedSize
 
 		if typeFlag == b'L' {
@@ -1184,8 +1248,8 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 	let knownSymlinks: Map[String, String] = [:]
 	let seenNonSymlinks: Set[String] = Set.New()
 	let regularPayloads: Map[String, List[U8]] = [:]
-	let cleanPaths: List[String] = []
-	let cleanParentDirs: List[String] = []
+	let cleanPaths = List[String].WithCapacity(entries.Len())
+	let cleanParentDirs = List[String].WithCapacity(entries.Len())
 
 	for entry in entries {
 		if !IsSafePath(entry.path) {

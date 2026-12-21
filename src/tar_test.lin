@@ -788,6 +788,94 @@ fun TestBulkAppendBlockPaddingLargePayload(t: ^testing.Test) {
 }
 
 @Test
+fun TestLargeEntryPreallocationAndHeaderBufferReuse(t: ^testing.Test) {
+	// 1 MiB + 37 bytes crosses many 512-byte blocks and exercises pre-sized output assembly.
+	let n: I64 = 1048576 + 37
+	let payload = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		payload.Push((i * 31 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	let big = Entry.Bytes("large/payload.bin", payload, 0o640)
+	let first = Entry{
+		path: "pkg/first.bin"
+		kind: .Regular
+		mode: 0o750
+		uid: 1234
+		gid: 5678
+		mtime: 1700000001
+		uname: "first-user"
+		gname: "first-group"
+		linkname: "stale-link"
+		data: StringToBytes("first")
+	}
+	let minimal = Entry.File("pkg/second.txt", "second")
+	let raw = MustEncode(t, [first, big, minimal])
+	let bigBlocks = (n + 511) / 512
+	// first header + first data block + big header + big data blocks + minimal header + minimal data block + 2 EOF blocks
+	t.Equal(raw.Len(), (5 + bigBlocks + 2) * 512)
+	let dec = MustDecode(t, raw)
+	t.Equal(dec.Len(), 3)
+	t.Assert(EqualBytes(dec[1].data, payload), "large multi-block payload must round-trip byte-for-byte")
+	t.Equal(dec[2].path, "pkg/second.txt")
+	t.Equal(dec[2].Text(), "second")
+
+	// Header buffer reuse must zero stale metadata from the first entry.
+	let minHdrOff = (3 + bigBlocks) * 512
+	t.Equal(raw[minHdrOff + 157], 0 as U8)
+	t.Equal(raw[minHdrOff + 265], 0 as U8)
+	t.Equal(raw[minHdrOff + 297], 0 as U8)
+	t.Equal(dec[2].uid, 0)
+	t.Equal(dec[2].gid, 0)
+	t.Equal(dec[2].uname, "")
+	t.Equal(dec[2].gname, "")
+	t.Equal(dec[2].linkname, "")
+	t.Equal(dec[2].mode, 0o644)
+
+	// Many mixed-size entries: exact output length and payload integrity.
+	let entries: List[Entry] = List[Entry].WithCapacity(64)
+	var k: I64 = 0
+	for k < 64 {
+		let size = k * 257 % 4096
+		let data = List[U8].WithCapacity(size)
+		var j: I64 = 0
+		for j < size {
+			data.Push((j + k) as U8)
+			j += 1
+		}
+		entries.Push(Entry.Bytes("mix/file_${k}.bin", data, 0o644))
+		k += 1
+	}
+	let mix = MustEncode(t, entries)
+	let mixDec = MustDecode(t, mix)
+	t.Equal(mixDec.Len(), 64)
+	var totalBlocks: I64 = 2
+	k = 0
+	for k < 64 {
+		let size = k * 257 % 4096
+		totalBlocks += 1
+		if size > 0 {
+			totalBlocks += (size + 511) / 512
+		}
+		k += 1
+	}
+	t.Equal(mix.Len(), totalBlocks * 512)
+	k = 0
+	for k < 64 {
+		let size = k * 257 % 4096
+		let expected = List[U8].WithCapacity(size)
+		var j: I64 = 0
+		for j < size {
+			expected.Push((j + k) as U8)
+			j += 1
+		}
+		t.Assert(EqualBytes(mixDec[k].data, expected), "mixed-size entry payload mismatch")
+		k += 1
+	}
+}
+
+@Test
 fun TestPaxRecordLengthAndSizeValidationBoundaries(t: ^testing.Test) {
 	// Self-inclusive PAX record length: "<len> <key>=<value>\n"
 	let rec1 = FormatPaxLine("a", "b")
