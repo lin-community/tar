@@ -1,5 +1,6 @@
 //! Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer, and safe filesystem extractor.
 
+import bytes as byteutil
 import std.fs
 import std.os
 import std.rand
@@ -46,61 +47,17 @@ const MAX_PAX_REC_LEN: I64 = 100000000
 
 /// Converts the raw bytes of `s` into a `List[U8]`.
 pub fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
-	}
-	out
+	byteutil.FromStringBytes(s)
 }
 
 /// Builds a `String` from raw `bytes`.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	for b in bytes {
-		sb.AppendByte(b)
-	}
-	sb.Build()
+	byteutil.ToStringBytes(bytes)
 }
 
 /// Returns `true` if byte lists `a` and `b` have identical length and contents.
 pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
-	if a.Len() != b.Len() { return false }
-	var i: I64 = 0
-	for i < a.Len() {
-		if a[i] != b[i] { return false }
-		i += 1
-	}
-	true
-}
-
-fun CloneBytes(src: List[U8]) -> List[U8] {
-	let out: List[U8] = []
-	for b in src {
-		out.Push(b)
-	}
-	out
-}
-
-fun SliceBytes(src: List[U8], start: I64, endExclusive: I64) -> List[U8] {
-	let out: List[U8] = []
-	var i = start
-	for i < endExclusive {
-		out.Push(src[i])
-		i += 1
-	}
-	out
-}
-
-fun SliceBytesToString(src: List[U8], start: I64, endExclusive: I64) -> String {
-	let sb = StringBuilder.New()
-	var i = start
-	for i < endExclusive {
-		sb.AppendByte(src[i])
-		i += 1
-	}
-	sb.Build()
+	byteutil.EqualBytes(a, b)
 }
 
 fun ContainsNul(s: String) -> Bool {
@@ -185,7 +142,7 @@ def Entry {
 			path: path
 			kind: .Regular
 			mode: mode
-			data: CloneBytes(data)
+			data: byteutil.CloneBytes(data)
 		}
 	}
 
@@ -529,7 +486,7 @@ fun TrimTrailingNulsToString(bytes: List[U8]) -> String {
 	for end > 0 && bytes[end - 1] == 0 as U8 {
 		end -= 1
 	}
-	SliceBytesToString(bytes, 0, end)
+	byteutil.ToStringBytesRange(bytes, 0, end)
 }
 
 fun ParsePaxRecords(payload: List[U8]) -> Map[String, String] ! String {
@@ -579,8 +536,8 @@ fun ParsePaxRecords(payload: List[U8]) -> Map[String, String] ! String {
 		if eqPos <= keyStart {
 			return .Err("tar: PAX extended header record missing key=value")
 		}
-		let key = SliceBytesToString(payload, keyStart, eqPos)
-		let val = SliceBytesToString(payload, eqPos + 1, recEnd - 1)
+		let key = byteutil.ToStringBytesRange(payload, keyStart, eqPos)
+		let val = byteutil.ToStringBytesRange(payload, eqPos + 1, recEnd - 1)
 		attrs.Set(key, val)
 		pos = recEnd
 	}
@@ -738,7 +695,7 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 			return .Err("tar: truncated entry block padding")
 		}
 
-		let payload: List[U8] = if size > 0 { SliceBytes(archiveBytes, dataStart, dataStart + size) } else { [] }
+		let payload: List[U8] = if size > 0 { byteutil.SliceBytes(archiveBytes, dataStart, dataStart + size) } else { [] }
 		off = dataStart + paddedSize
 
 		if typeFlag == b'L' {

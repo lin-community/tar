@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import bytes
 import std.fs
 import std.testing
 
@@ -382,26 +383,26 @@ fun TestChecksumCorruptionTruncationAndInvalidInputs(t: ^testing.Test) {
 
 	// Corrupted header checksum
 	let valid = MustEncode(t, [Entry.File("notes.txt", "important data")])
-	let corrupted = CloneBytes(valid)
+	let corrupted = bytes.CloneBytes(valid)
 	corrupted.Set(0, b'X')
 	if let .Ok(_) = Decode(corrupted) {
 		t.Fail("expected checksum mismatch error on mutated header byte")
 	}
 
 	// Truncated header (< 512 bytes)
-	let shortHeader = SliceBytes(valid, 0, 200)
+	let shortHeader = bytes.SliceBytes(valid, 0, 200)
 	if let .Ok(_) = Decode(shortHeader) {
 		t.Fail("expected error on truncated <512-byte header")
 	}
 
 	// Truncated entry payload (header claims 14 bytes, archive ends right after 512-byte header)
-	let noPayload = SliceBytes(valid, 0, 512)
+	let noPayload = bytes.SliceBytes(valid, 0, 512)
 	if let .Ok(_) = Decode(noPayload) {
 		t.Fail("expected error on missing entry payload")
 	}
 
 	// Truncated entry 512-byte block padding (header + 14 bytes without 498-byte block padding)
-	let unpaddedPayload = SliceBytes(valid, 0, 526)
+	let unpaddedPayload = bytes.SliceBytes(valid, 0, 526)
 	if let .Ok(_) = Decode(unpaddedPayload) {
 		t.Fail("expected error on truncated entry block padding")
 	}
@@ -649,13 +650,13 @@ fun TestEmptyFilesLongNamesDirsSymlinksAndChecksumErrors(t: ^testing.Test) {
 	t.Equal(dec[5].linkname, "../empty.txt")
 
 	// Checksum error cases: corrupted checksum digit, blank checksum field
-	let badDigit = CloneBytes(raw)
+	let badDigit = bytes.CloneBytes(raw)
 	badDigit.Set(148, b'9')
 	if let .Ok(_) = Decode(badDigit) {
 		t.Fail("expected error on non-octal checksum digit")
 	}
 
-	let blankChk = CloneBytes(raw)
+	let blankChk = bytes.CloneBytes(raw)
 	var i: I64 = 148
 	for i < 156 {
 		blankChk.Set(i, b' ')
@@ -664,6 +665,65 @@ fun TestEmptyFilesLongNamesDirsSymlinksAndChecksumErrors(t: ^testing.Test) {
 	if let .Ok(_) = Decode(blankChk) {
 		t.Fail("expected error on blank checksum field")
 	}
+}
+
+@Test
+fun TestByteHelpersDelegationAndEdgeCases(t: ^testing.Test) {
+	let empty: List[U8] = []
+	let empty2: List[U8] = []
+	t.Equal(BytesToString(empty), "")
+	t.Equal(StringToBytes("").Len(), 0)
+	t.Assert(EqualBytes(empty, empty2), "empty byte lists must compare equal")
+
+	// Raw 0x00..0xFF round-trip through public wrappers
+	let all = AllByteValues()
+	let raw = BytesToString(all)
+	t.Equal(raw.Len(), 256)
+	let back = StringToBytes(raw)
+	t.Equal(back.Len(), 256)
+	t.Assert(EqualBytes(back, all), "StringToBytes(BytesToString(all)) must preserve all 0x00..0xFF bytes")
+	t.Assert(EqualBytes(all, back), "EqualBytes must be symmetric for equal lists")
+	t.Assert(!EqualBytes(all, bytes.SliceBytes(all, 0, 255)), "EqualBytes must reject differing lengths")
+	let mutated = bytes.CloneBytes(all)
+	mutated.Set(0, 0xAA as U8)
+	t.Assert(!EqualBytes(all, mutated), "EqualBytes must reject differing contents")
+
+	// CloneBytes: empty input and mutation independence
+	let clonedEmpty = bytes.CloneBytes(empty)
+	t.Equal(clonedEmpty.Len(), 0)
+	let src: List[U8] = [1 as U8, 2 as U8, 3 as U8]
+	let cloned = bytes.CloneBytes(src)
+	src.Set(1, 0xff as U8)
+	t.Equal(cloned[1], 2 as U8)
+	cloned.Push(4 as U8)
+	t.Equal(src.Len(), 3)
+
+	// Entry.Bytes clones input bytes so later caller mutations do not affect the entry
+	let payload: List[U8] = [10 as U8, 20 as U8]
+	let clonedEntry = Entry.Bytes("clone.bin", payload, 0o600)
+	payload.Set(0, 99 as U8)
+	payload.Push(30 as U8)
+	t.Equal(clonedEntry.Size(), 2)
+	t.Equal(clonedEntry.data[0], 10 as U8)
+	t.Equal(clonedEntry.data[1], 20 as U8)
+
+	// Shared SliceBytes clamped range semantics (negative/inverted/oversized bounds never trap)
+	let data: List[U8] = [0 as U8, 1 as U8, 2 as U8, 3 as U8]
+	let mid = bytes.SliceBytes(data, 1, 3)
+	t.Equal(mid.Len(), 2)
+	t.Equal(mid[0], 1 as U8)
+	t.Equal(mid[1], 2 as U8)
+	let negStart = bytes.SliceBytes(data, -5, 2)
+	t.Equal(negStart.Len(), 2)
+	t.Equal(negStart[0], 0 as U8)
+	t.Equal(negStart[1], 1 as U8)
+	let bigEnd = bytes.SliceBytes(data, 2, 100)
+	t.Equal(bigEnd.Len(), 2)
+	t.Equal(bigEnd[0], 2 as U8)
+	t.Equal(bytes.SliceBytes(data, 3, 1).Len(), 0)
+	t.Equal(bytes.SliceBytes(data, 99, 100).Len(), 0)
+	t.Equal(bytes.SliceBytes(data, -3, -1).Len(), 0)
+	t.Equal(bytes.SliceBytes(empty, 0, 5).Len(), 0)
 }
 
 @Bench
