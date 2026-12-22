@@ -1,6 +1,6 @@
 [package]
 name = "tar"
-version = "0.1.7"
+version = "0.1.9"
 lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin POSIX ustar and GNU/PAX-compatible tar archive reader, writer, and safe filesystem extractor."
@@ -8,4 +8,4 @@ description_zh = "纯 Lin 实现的 POSIX ustar 兼容 tar 归档读写、长路
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/bytes" = "0.2.0"
+"lin-community/bytes" = "^0.3.1"

@@ -21,7 +21,7 @@ Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer,
 
 ```toml
 [dependencies]
-"lin-community/tar" = "0.1.7"
+"lin-community/tar" = "0.1.9"
 ```
 
 ```bash
