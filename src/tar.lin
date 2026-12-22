@@ -1206,7 +1206,7 @@ pub fun WriteArchive(tarPath: String, entries: List[Entry]) -> Unit ! String {
 	}
 	let bytes = try Encode(entries)
 	let tempPath = try NewTempArchivePath(tarPath)
-	if let .Err(e) = fs.WriteBytes(FsPath(tempPath), bytes) {
+	if let .Err(e) = fs.WriteBytes(FsPath(tempPath), bytes.AsSlice()) {
 		_ = fs.Remove(FsPath(tempPath))
 		return .Err("tar: failed to write archive file: " + tarPath + ": " + e.ToString())
 	}
@@ -1222,19 +1222,14 @@ pub fun ReadArchive(tarPath: String) -> List[Entry] ! String {
 	if tarPath.Len() == 0 || ContainsNul(tarPath) {
 		return .Err("tar: invalid archive file path")
 	}
-	if fs.IsDirectory(FsPath(tarPath)) {
+	if fs.IsDir(FsPath(tarPath)) {
 		return .Err("tar: archive path is a directory: " + tarPath)
 	}
-	var fh = match fs.File.Open(FsPath(tarPath)) {
-		.Ok(f) => f
+	let raw = match fs.ReadBytes(FsPath(tarPath)) {
+		.Ok(b) => b
 		.Err(e) => return .Err("tar: " + e.ToString())
 	}
-	defer fh.Close()
-	let raw = match fh.ReadAll() {
-		.Ok(s) => s
-		.Err(e) => return .Err("tar: " + e.ToString())
-	}
-	Decode(StringToBytes(raw))
+	Decode(raw)
 }
 
 /// Safely extracts `archiveBytes` into `destDir`, rejecting Tar-Slip (`..`, absolute, drive-prefixed) paths and any symlink escaping `destDir`. Returns the number of extracted entries.
@@ -1325,7 +1320,7 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 				}
 			}
 			.Regular => {
-				if let .Err(e) = fs.WriteBytes(FsPath(fullPath), entry.data) {
+				if let .Err(e) = fs.WriteBytes(FsPath(fullPath), entry.data.AsSlice()) {
 					return .Err("tar: failed to write regular file: " + fullPath + ": " + e.ToString())
 				}
 			}
@@ -1333,7 +1328,7 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 				let segs = CleanSafeSegments(entry.path)
 				let resolvedRel = try ResolveSymlinkWithinRoot(ParentSegmentsOf(segs), entry.linkname, knownSymlinks, 0)
 				if let .Some(targetBytes) = regularPayloads.Get(resolvedRel) {
-					if let .Err(e) = fs.WriteBytes(FsPath(fullPath), targetBytes) {
+					if let .Err(e) = fs.WriteBytes(FsPath(fullPath), targetBytes.AsSlice()) {
 						return .Err("tar: failed to materialize symlink target: " + fullPath + ": " + e.ToString())
 					}
 				}

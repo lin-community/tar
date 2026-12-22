@@ -493,7 +493,7 @@ fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 		}
 	}
 	t.Equal(count, 5)
-	t.Assert(fs.IsDirectory(extractDir + "/assets"))
+	t.Assert(fs.IsDir(extractDir + "/assets"))
 	t.Equal(MustReadText(t, extractDir + "/README.md"), "# Lin Tar Bundle\n")
 	t.Equal(MustReadText(t, extractDir + "/assets/readme_alias.md"), "# Lin Tar Bundle\n")
 	t.Equal(MustReadText(t, extractDir + "/" + longRelPath), "deep-leaf-ok")
@@ -507,7 +507,7 @@ fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 		}
 	}
 	defer binFh.Close()
-	let extractedBinStr = match binFh.ReadAll() {
+	let extractedBinStr = match binFh.ReadAllString() {
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("read extracted binary file failed: " + e.ToString())
@@ -1173,7 +1173,7 @@ fun TestWriteArchiveAtomicReplaceAndCleanup(t: ^testing.Test) {
 	if let .Ok(_) = WriteArchive(dirDest, dummyEntries) {
 		t.Fail("expected WriteArchive to fail when destination is a directory")
 	}
-	t.Assert(fs.IsDirectory(dirDest), "directory destination must remain intact")
+	t.Assert(fs.IsDir(dirDest), "directory destination must remain intact")
 	t.Equal(CountTempFilesIn(t, baseDir), 0)
 
 	// Unwritable destination parent must fail cleanly without creating the archive.
