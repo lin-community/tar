@@ -2,6 +2,7 @@
 
 import bytes
 import std.fs
+import std.process
 import std.testing
 
 fun AllByteValues() -> List[U8] {
@@ -446,6 +447,82 @@ fun TestPathTraversalSecurityMatrix(t: ^testing.Test) {
 }
 
 @Test
+fun TestAdversarialClassicUstarLeadingSpaceOctalHeader(t: ^testing.Test) {
+	let hdr = NewZeroBlock()
+	WriteStringField(hdr, 0, 100, "classic.txt")
+	// Classic USTAR numeric fields use leading spaces (and optional trailing space/NUL padding).
+	WriteStringField(hdr, 100, 8, " 000644 ")
+	WriteStringField(hdr, 108, 8, " 000000")
+	WriteStringField(hdr, 116, 8, " 000000")
+	WriteStringField(hdr, 124, 12, "  000000005 ")
+	WriteStringField(hdr, 136, 12, "  000000000 ")
+	hdr.Set(156, b'0')
+	WriteStringField(hdr, 257, 6, "ustar")
+	hdr.Set(262, 0 as U8)
+	hdr.Set(263, b'0')
+	hdr.Set(264, b'0')
+	FinalizeHeaderChecksum(hdr)
+
+	let stream: List[U8] = []
+	for b in hdr {
+		stream.Push(b)
+	}
+	AppendBytesAndPad512(stream, StringToBytes("hello"))
+	var z: I64 = 0
+	for z < 1024 {
+		stream.Push(0 as U8)
+		z += 1
+	}
+
+	let decoded = MustDecode(t, stream)
+	t.Equal(decoded.Len(), 1)
+	t.Equal(decoded[0].path, "classic.txt")
+	t.Equal(decoded[0].kind, EntryKind.Regular)
+	t.Equal(decoded[0].mode, 0o644)
+	t.Equal(decoded[0].uid, 0)
+	t.Equal(decoded[0].gid, 0)
+	t.Equal(decoded[0].mtime, 0)
+	t.Equal(decoded[0].Size(), 5)
+	t.Equal(decoded[0].Text(), "hello")
+}
+
+@Test
+fun TestAdversarialPathTraversalAndSymlinkRejectionRegression(t: ^testing.Test) {
+	let base = t.TempDir()
+	let absoluteEvil = base + "/abs_escape.txt"
+
+	// Tar-Slip paths: parent traversal, nested traversal, absolute path, and backslash separator.
+	let traversalArchive = MustEncode(t, [Entry.File("benign.txt", "ok"), Entry.File("../escape.txt", "pwned"), Entry.File("nested/../../escape2.txt", "pwned"), Entry.File(absoluteEvil, "pwned"), Entry.File("win\\escape.txt", "pwned")])
+	if let .Ok(_) = ExtractToDir(traversalArchive, base + "/trav") {
+		t.Fail("expected traversal archive to be rejected")
+	}
+	t.Assert(!fs.Exists(base + "/escape.txt"), "parent directory escape file must never be written")
+	t.Assert(!fs.Exists(base + "/escape2.txt"), "nested traversal escape file must never be written")
+	t.Assert(!fs.Exists(absoluteEvil), "absolute path entry must never be written")
+	t.Assert(!fs.Exists(base + "/trav/benign.txt"), "pre-flight rejection must prevent partial extraction")
+
+	// Symlink escape: absolute target, relative escape, 2-hop chain, and write-through symlink component.
+	let absSym = MustEncode(t, [Entry.Symlink("leak", "/etc/passwd")])
+	if let .Ok(_) = ExtractToDir(absSym, base + "/sym_abs") {
+		t.Fail("expected absolute symlink target rejection")
+	}
+	let relSym = MustEncode(t, [Entry.Symlink("dir/leak", "../../outside.txt")])
+	if let .Ok(_) = ExtractToDir(relSym, base + "/sym_rel") {
+		t.Fail("expected relative escaping symlink rejection")
+	}
+	t.Assert(!fs.Exists(base + "/sym_rel/outside.txt"), "relative symlink escape must never write outside destination")
+	let chainSym = MustEncode(t, [Entry.Symlink("a/hop", ".."), Entry.Symlink("a/hop/escape", "../outside.txt")])
+	if let .Ok(_) = ExtractToDir(chainSym, base + "/sym_chain") {
+		t.Fail("expected 2-hop symlink chain escape rejection")
+	}
+	let throughSym = MustEncode(t, [Entry.Dir("real"), Entry.Symlink("alias", "real"), Entry.File("alias/inside.txt", "blocked")])
+	if let .Ok(_) = ExtractToDir(throughSym, base + "/sym_through") {
+		t.Fail("expected write-through symlink component rejection")
+	}
+	t.Assert(!fs.Exists(base + "/sym_through/real/inside.txt"), "write-through symlink file must never be created")
+}
+
+@Test
 fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 	let baseDir = t.TempDir()
 	let archivePath = baseDir + "/bundle.tar"
@@ -493,28 +570,21 @@ fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 		}
 	}
 	t.Equal(count, 5)
-	t.Assert(fs.IsDirectory(extractDir + "/assets"))
+	t.Assert(fs.IsDir(extractDir + "/assets"))
 	t.Equal(MustReadText(t, extractDir + "/README.md"), "# Lin Tar Bundle\n")
 	t.Equal(MustReadText(t, extractDir + "/assets/readme_alias.md"), "# Lin Tar Bundle\n")
 	t.Equal(MustReadText(t, extractDir + "/" + longRelPath), "deep-leaf-ok")
 
-	// Verify binary 0x00..0xFF extracted file byte-for-byte via fs.File
-	var binFh = match fs.File.Open(extractDir + "/assets/bytes.bin") {
-		.Ok(f) => f
-		.Err(e) => {
-			t.Fail("open extracted binary file failed: " + e.ToString())
-			return
-		}
-	}
-	defer binFh.Close()
-	let extractedBinStr = match binFh.ReadAll() {
-		.Ok(s) => s
+	// Verify binary 0x00..0xFF extracted file byte-for-byte via fs.ReadBytes
+	let extractedBin = match fs.ReadBytes(extractDir + "/assets/bytes.bin") {
+		.Ok(b) => b
 		.Err(e) => {
 			t.Fail("read extracted binary file failed: " + e.ToString())
-			""
+			let empty: List[U8] = []
+			empty
 		}
 	}
-	t.Assert(EqualBytes(StringToBytes(extractedBinStr), binPayload), "extracted binary file must match 0x00..0xFF")
+	t.Assert(EqualBytes(extractedBin, binPayload), "extracted binary file must match 0x00..0xFF")
 
 	// Reject Tar-Slip ../evil and ensure atomic pre-flight (no partial files written!)
 	let slipDir = baseDir + "/slip_target/sub"
@@ -724,43 +794,6 @@ fun TestByteHelpersDelegationAndEdgeCases(t: ^testing.Test) {
 	t.Equal(bytes.SliceBytes(data, 99, 100).Len(), 0)
 	t.Equal(bytes.SliceBytes(data, -3, -1).Len(), 0)
 	t.Equal(bytes.SliceBytes(empty, 0, 5).Len(), 0)
-}
-
-@Bench
-fun BenchTarEncodeAndDecode(b: ^testing.Bench) {
-	let payload = RepeatChar(b'A', 4096)
-	let entries: List[Entry] = []
-	var i: I64 = 0
-	for i < 16 {
-		entries.Push(Entry.File("pkg/src/file_${i}.txt", payload))
-		i += 1
-	}
-	let encoded: List[U8] = match Encode(entries) {
-		.Ok(v) => v
-		.Err(_) => []
-	}
-
-	b.Run("encode_16x4k", (sb) => {
-		sb.SetBytes(encoded.Len())
-		sb.Iter(() => {
-			match Encode(entries) {
-
-				.Ok(out) => sb.Keep(out.Len())
-				.Err(_) => {}
-			}
-		})
-	})
-
-	b.Run("decode_16x4k", (sb) => {
-		sb.SetBytes(encoded.Len())
-		sb.Iter(() => {
-			match Decode(encoded) {
-
-				.Ok(es) => sb.Keep(es.Len())
-				.Err(_) => {}
-			}
-		})
-	})
 }
 
 @Test
@@ -1173,7 +1206,7 @@ fun TestWriteArchiveAtomicReplaceAndCleanup(t: ^testing.Test) {
 	if let .Ok(_) = WriteArchive(dirDest, dummyEntries) {
 		t.Fail("expected WriteArchive to fail when destination is a directory")
 	}
-	t.Assert(fs.IsDirectory(dirDest), "directory destination must remain intact")
+	t.Assert(fs.IsDir(dirDest), "directory destination must remain intact")
 	t.Equal(CountTempFilesIn(t, baseDir), 0)
 
 	// Unwritable destination parent must fail cleanly without creating the archive.
@@ -1183,4 +1216,146 @@ fun TestWriteArchiveAtomicReplaceAndCleanup(t: ^testing.Test) {
 	}
 	t.Assert(!fs.Exists(missingParent), "archive must not exist when parent is missing")
 	t.Equal(CountTempFilesIn(t, baseDir), 0)
+}
+
+fun CreateSymlinkForTest(target: String, linkPath: String) -> Bool {
+	if !BuildTarget.IS_UNIX { return false }
+	var cmd = process.Command.New("ln")
+	let args = ["-s", target, linkPath]
+	cmd.Args(args.AsSlice())
+	match cmd.Output() {
+		.Ok(o) => o.IsSuccess()
+		.Err(_) => false
+	}
+}
+
+@Test
+fun TestAdversarialHardlinkAndOversizedEntryRejection(t: ^testing.Test) {
+	let base = t.TempDir()
+
+	// Hardlink typeflag '1' must be rejected by both Decode and ExtractToDir.
+	let hardHdr = NewZeroBlock()
+	WriteStringField(hardHdr, 0, 100, "hardlink.txt")
+	_ = WriteNumericField(hardHdr, 100, 8, 0o644)
+	_ = WriteNumericField(hardHdr, 108, 8, 0)
+	_ = WriteNumericField(hardHdr, 116, 8, 0)
+	_ = WriteNumericField(hardHdr, 124, 12, 0)
+	_ = WriteNumericField(hardHdr, 136, 12, 0)
+	hardHdr.Set(156, b'1')
+	WriteStringField(hardHdr, 157, 100, "target.txt")
+	WriteStringField(hardHdr, 257, 6, "ustar")
+	hardHdr.Set(262, 0 as U8)
+	hardHdr.Set(263, b'0')
+	hardHdr.Set(264, b'0')
+	FinalizeHeaderChecksum(hardHdr)
+	let hardStream: List[U8] = []
+	AppendBlock(hardStream, hardHdr)
+	let zeros = NewZeroBlock()
+	AppendBlock(hardStream, zeros)
+	AppendBlock(hardStream, zeros)
+	if let .Ok(_) = Decode(hardStream) {
+		t.Fail("expected hardlink typeflag '1' rejection")
+	}
+	if let .Ok(_) = ExtractToDir(hardStream, base + "/hard") {
+		t.Fail("expected ExtractToDir to reject hardlink entry")
+	}
+	t.Assert(!fs.Exists(base + "/hard/hardlink.txt"), "hardlink entry must never be materialized")
+
+	// Oversized declared entry size (8 GiB-1) must be rejected as truncated before allocation.
+	let bigHdr = NewZeroBlock()
+	WriteStringField(bigHdr, 0, 100, "huge.bin")
+	_ = WriteNumericField(bigHdr, 100, 8, 0o644)
+	_ = WriteNumericField(bigHdr, 108, 8, 0)
+	_ = WriteNumericField(bigHdr, 116, 8, 0)
+	let giantSize: I64 = 0o77777777777
+	match WriteNumericField(bigHdr, 124, 12, giantSize) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("failed to encode oversized size field: " + e)
+			return
+		}
+	}
+	_ = WriteNumericField(bigHdr, 136, 12, 0)
+	bigHdr.Set(156, b'0')
+	WriteStringField(bigHdr, 257, 6, "ustar")
+	bigHdr.Set(262, 0 as U8)
+	bigHdr.Set(263, b'0')
+	bigHdr.Set(264, b'0')
+	FinalizeHeaderChecksum(bigHdr)
+	let bigStream: List[U8] = []
+	AppendBlock(bigStream, bigHdr)
+	AppendBlock(bigStream, zeros)
+	AppendBlock(bigStream, zeros)
+	if let .Ok(_) = Decode(bigStream) {
+		t.Fail("expected oversized entry size rejection")
+	}
+	if let .Ok(_) = ExtractToDir(bigStream, base + "/big") {
+		t.Fail("expected ExtractToDir to reject oversized entry")
+	}
+	t.Assert(!fs.Exists(base + "/big/huge.bin"), "oversized entry must never be materialized")
+}
+
+@Test
+fun TestAdversarialLstatSymlinkGuardOnExtraction(t: ^testing.Test) {
+	let base = t.TempDir()
+	// t.TempDir may reuse a path from a prior test invocation; reset it so symlink setup is fresh.
+	if let .Err(e) = fs.RemoveAll(FsPath(base)) {
+		t.Fail("RemoveAll base failed: " + e.ToString())
+		return
+	}
+	if let .Err(e) = fs.EnsureDir(FsPath(base)) {
+		t.Fail("EnsureDir base failed: " + e.ToString())
+		return
+	}
+	let outside = base + "/outside"
+	if let .Err(e) = fs.EnsureDir(outside) {
+		t.Fail("EnsureDir outside failed: " + e.ToString())
+		return
+	}
+	if let .Err(e) = fs.WriteText(outside + "/secret.txt", "original") {
+		t.Fail("WriteText outside failed: " + e.ToString())
+		return
+	}
+	let dest = base + "/dest"
+	if let .Err(e) = fs.EnsureDir(dest) {
+		t.Fail("EnsureDir dest failed: " + e.ToString())
+		return
+	}
+	let linkComponent = dest + "/trap"
+	if !CreateSymlinkForTest(outside, linkComponent) {
+		t.Skip("symlink creation unavailable in this environment")
+		return
+	}
+	let archive = MustEncode(t, [Entry.File("trap/escaped.txt", "pwned")])
+	if let .Ok(_) = ExtractToDir(archive, dest) {
+		t.Fail("expected Lstat guard to reject existing symlink component")
+	}
+	t.Assert(!fs.Exists(outside + "/escaped.txt"), "symlink component must never receive extracted files")
+
+	let dest2 = base + "/dest2"
+	if let .Err(e) = fs.EnsureDir(dest2) {
+		t.Fail("EnsureDir dest2 failed: " + e.ToString())
+		return
+	}
+	let linkFile = dest2 + "/file.txt"
+	if !CreateSymlinkForTest(outside + "/secret.txt", linkFile) {
+		t.Skip("symlink creation unavailable in this environment")
+		return
+	}
+	let archive2 = MustEncode(t, [Entry.File("file.txt", "pwned")])
+	if let .Ok(_) = ExtractToDir(archive2, dest2) {
+		t.Fail("expected Lstat guard to reject overwriting existing symlink target")
+	}
+	t.Equal(MustReadText(t, outside + "/secret.txt"), "original")
+
+	let linkDest = base + "/dest_link"
+	if !CreateSymlinkForTest(outside, linkDest) {
+		t.Skip("symlink creation unavailable in this environment")
+		return
+	}
+	let archive3 = MustEncode(t, [Entry.File("via_link.txt", "pwned")])
+	if let .Ok(_) = ExtractToDir(archive3, linkDest) {
+		t.Fail("expected Lstat guard to reject symlink destination directory")
+	}
+	t.Assert(!fs.Exists(outside + "/via_link.txt"), "symlink destination must never receive extracted files")
 }

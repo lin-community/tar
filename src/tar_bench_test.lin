@@ -1,0 +1,48 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchRepeatChar(ch: U8, count: I64) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < count {
+		sb.AppendByte(ch)
+		i += 1
+	}
+	sb.Build()
+}
+
+@Bench
+fun BenchTarEncodeAndDecode(b: ^testing.Bench) {
+	let payload = BenchRepeatChar(b'A', 4096)
+	let entries: List[Entry] = []
+	var i: I64 = 0
+	for i < 16 {
+		entries.Push(Entry.File("pkg/src/file_${i}.txt", payload))
+		i += 1
+	}
+	let encoded: List[U8] = match Encode(entries) {
+		.Ok(v) => v
+		.Err(_) => []
+	}
+
+	b.Run("encode_16x4k", (sb) => {
+		sb.SetBytes(encoded.Len())
+		sb.Iter(() => {
+			match Encode(entries) {
+				.Ok(out) => sb.Keep(out.Len())
+				.Err(_) => {}
+			}
+		})
+	})
+
+	b.Run("decode_16x4k", (sb) => {
+		sb.SetBytes(encoded.Len())
+		sb.Iter(() => {
+			match Decode(encoded) {
+				.Ok(es) => sb.Keep(es.Len())
+				.Err(_) => {}
+			}
+		})
+	})
+}

@@ -1,6 +1,5 @@
 //! Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer, and safe filesystem extractor.
 
-import bytes as byteutil
 import std.fs
 import std.os
 import std.rand
@@ -55,14 +54,15 @@ pub fun StringToBytes(s: String) -> List[U8] {
 	out
 }
 
-/// Builds a `String` from raw `bytes`.
+/// Builds a `String` from raw `bytes` via the native `String.FromBytes` intrinsic.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	byteutil.ToStringBytes(bytes)
+	if bytes.Len() == 0 { return "" }
+	String.FromBytes(bytes.AsSlice())
 }
 
 /// Returns `true` if byte lists `a` and `b` have identical length and contents.
 pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
-	byteutil.EqualBytes(a, b)
+	a.AsSlice() == b.AsSlice()
 }
 
 fun ContainsNul(s: String) -> Bool {
@@ -287,7 +287,7 @@ fun SplitUstarPath(path: String) -> struct(Bool, String, String) {
 		if path.ByteAt(i) == b'/' {
 			let remLen = path.Len() - i - 1
 			if remLen >= 1 && remLen <= HDR_NAME_LEN {
-				return .(true, path.Slice(0, i), path.Slice(i + 1, path.Len()))
+				return .(true, path[0..i], path[i + 1..path.Len()])
 			}
 		}
 		i -= 1
@@ -425,7 +425,7 @@ pub fun Encode(entries: List[Entry]) -> List[U8] ! String {
 		var hdrPrefix = split.1
 		if !split.0 {
 			try AppendGnuLongHeader(out, hdrBuf, zeroBlock, b'L', entry.path)
-			hdrName = if entry.path.Len() > HDR_NAME_LEN { entry.path.Slice(0, HDR_NAME_LEN) } else { entry.path }
+			hdrName = if entry.path.Len() > HDR_NAME_LEN { entry.path[0..HDR_NAME_LEN] } else { entry.path }
 			hdrPrefix = ""
 		}
 
@@ -453,16 +453,15 @@ fun IsZeroBlock(buf: List[U8], baseOff: I64) -> Bool {
 }
 
 fun ReadCStringField(buf: List[U8], baseOff: I64, offset: I64, maxLen: I64) -> String {
-	if maxLen <= 0 || buf[baseOff + offset] == 0 as U8 { return "" }
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < maxLen {
-		let b = buf[baseOff + offset + i]
-		if b == 0 as U8 { break }
-		sb.AppendByte(b)
-		i += 1
+	if maxLen <= 0 { return "" }
+	let start = baseOff + offset
+	if buf[start] == 0 as U8 { return "" }
+	var n: I64 = 1
+	for n < maxLen {
+		if buf[start + n] == 0 as U8 { break }
+		n += 1
 	}
-	sb.Build()
+	String.FromBytes(buf[start..start + n])
 }
 
 fun ParseNumericField(buf: List[U8], baseOff: I64, offset: I64, width: I64, requireDigit: Bool) -> I64 ! String {
@@ -493,6 +492,8 @@ fun ParseNumericField(buf: List[U8], baseOff: I64, offset: I64, width: I64, requ
 		i += 1
 	}
 
+	// Classic USTAR numeric fields may carry leading/trailing ASCII spaces plus NUL padding.
+	// Trim them explicitly before validating octal digits (never rely on implicit Parse trimming).
 	var start: I64 = 0
 	for start < end && buf[baseOff + offset + start] == b' ' {
 		start += 1
@@ -545,23 +546,24 @@ fun IsPosixUstarMagic(buf: List[U8], baseOff: I64) -> Bool {
 	buf[baseOff + HDR_MAGIC_OFF] == b'u' && buf[baseOff + HDR_MAGIC_OFF + 1] == b's' && buf[baseOff + HDR_MAGIC_OFF + 2] == b't' && buf[baseOff + HDR_MAGIC_OFF + 3] == b'a' && buf[baseOff + HDR_MAGIC_OFF + 4] == b'r' && buf[baseOff + HDR_MAGIC_OFF + 5] == 0 as U8
 }
 
-fun TrimTrailingNulsToString(bytes: List[U8]) -> String {
-	var end = bytes.Len()
-	for end > 0 && bytes[end - 1] == 0 as U8 {
+fun TrimTrailingNulsRangeToString(bytes: List[U8], start: I64, len: I64) -> String {
+	var end = start + len
+	for end > start && bytes[end - 1] == 0 as U8 {
 		end -= 1
 	}
-	byteutil.ToStringBytesRange(bytes, 0, end)
+	if end <= start { return "" }
+	String.FromBytes(bytes[start..end])
 }
 
-fun ParsePaxRecords(payload: List[U8]) -> Map[String, String] ! String {
+fun ParsePaxRecords(data: List[U8], baseOff: I64, len: I64) -> Map[String, String] ! String {
 	let attrs: Map[String, String] = [:]
 	var pos: I64 = 0
-	for pos < payload.Len() {
+	for pos < len {
 		let recStart = pos
 		var recLen: I64 = 0
 		var digits: I64 = 0
-		for pos < payload.Len() && payload[pos] != b' ' {
-			let b = payload[pos]
+		for pos < len && data[baseOff + pos] != b' ' {
+			let b = data[baseOff + pos]
 			if b < b'0' || b > b'9' {
 				return .Err("tar: invalid length in PAX extended header")
 			}
@@ -573,7 +575,7 @@ fun ParsePaxRecords(payload: List[U8]) -> Map[String, String] ! String {
 			digits += 1
 			pos += 1
 		}
-		if digits == 0 || pos >= payload.Len() || payload[pos] != b' ' {
+		if digits == 0 || pos >= len || data[baseOff + pos] != b' ' {
 			return .Err("tar: malformed PAX extended header record")
 		}
 		// A minimal record is "<digits> k=v\n", i.e. at least digits + 4 bytes.
@@ -581,17 +583,15 @@ fun ParsePaxRecords(payload: List[U8]) -> Map[String, String] ! String {
 			return .Err("tar: PAX extended header record length too small")
 		}
 		let recEnd = recStart + recLen
-		if recEnd > payload.Len() {
-			return .Err("tar: PAX extended header record out of bounds")
-		}
-		if payload[recEnd - 1] != b'\n' {
+		if recEnd > len { return .Err("tar: PAX extended header record out of bounds") }
+		if data[baseOff + recEnd - 1] != b'\n' {
 			return .Err("tar: PAX extended header record missing trailing newline")
 		}
 		let keyStart = pos + 1
 		var eqPos: I64 = -1
 		var k = keyStart
 		for k < recEnd - 1 {
-			if payload[k] == b'=' {
+			if data[baseOff + k] == b'=' {
 				eqPos = k
 				break
 			}
@@ -600,8 +600,12 @@ fun ParsePaxRecords(payload: List[U8]) -> Map[String, String] ! String {
 		if eqPos <= keyStart {
 			return .Err("tar: PAX extended header record missing key=value")
 		}
-		let key = byteutil.ToStringBytesRange(payload, keyStart, eqPos)
-		let val = byteutil.ToStringBytesRange(payload, eqPos + 1, recEnd - 1)
+		let keyFrom = baseOff + keyStart
+		let keyTo = baseOff + eqPos
+		let valFrom = baseOff + eqPos + 1
+		let valTo = baseOff + recEnd - 1
+		let key = String.FromBytes(data[keyFrom..keyTo])
+		let val = String.FromBytes(data[valFrom..valTo])
 		attrs.Set(key, val)
 		pos = recEnd
 	}
@@ -759,19 +763,18 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 			return .Err("tar: truncated entry block padding")
 		}
 
-		let payload: List[U8] = if size > 0 { CopyBytesRange(archiveBytes, dataStart, dataStart + size) } else { [] }
 		off = dataStart + paddedSize
 
 		if typeFlag == b'L' {
-			nextGnuPath = .Some(TrimTrailingNulsToString(payload))
+			nextGnuPath = .Some(TrimTrailingNulsRangeToString(archiveBytes, dataStart, size))
 			continue
 		}
 		if typeFlag == b'K' {
-			nextGnuLink = .Some(TrimTrailingNulsToString(payload))
+			nextGnuLink = .Some(TrimTrailingNulsRangeToString(archiveBytes, dataStart, size))
 			continue
 		}
 		if typeFlag == b'x' || typeFlag == b'X' {
-			let parsed = try ParsePaxRecords(payload)
+			let parsed = try ParsePaxRecords(archiveBytes, dataStart, size)
 			for k in parsed.Keys() {
 				if let .Some(v) = parsed.Get(k) {
 					if k == "size" {
@@ -784,7 +787,7 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 			continue
 		}
 		if typeFlag == b'g' {
-			let parsed = try ParsePaxRecords(payload)
+			let parsed = try ParsePaxRecords(archiveBytes, dataStart, size)
 			for k in parsed.Keys() {
 				if let .Some(v) = parsed.Get(k) {
 					if k == "size" {
@@ -911,7 +914,7 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 			return .Err("tar: unsupported entry typeflag: ${typeFlag as I64}")
 		}
 
-		let entryData: List[U8] = if kind == .Regular { payload } else { [] }
+		let entryData: List[U8] = if kind == .Regular && size > 0 { CopyBytesRange(archiveBytes, dataStart, dataStart + size) } else { [] }
 		entries.Push(Entry{
 			path: resolvedPath
 			kind: kind
@@ -938,7 +941,7 @@ fun SplitSlashSegments(p: String) -> List[String] {
 	var i: I64 = 0
 	for i <= p.Len() {
 		if i == p.Len() || p.ByteAt(i) == b'/' {
-			segs.Push(p.Slice(start, i))
+			segs.Push(p[start..i])
 			start = i + 1
 		}
 		i += 1
@@ -1086,7 +1089,7 @@ fun DirOfPath(path: String) -> String {
 	for i >= 0 {
 		if path.ByteAt(i) == b'/' {
 			if i == 0 { return "/" }
-			return path.Slice(0, i)
+			return path[0..i]
 		}
 		i -= 1
 	}
@@ -1111,7 +1114,7 @@ fun WinExtendedPath(path: String) -> String {
 		}
 		if norm.StartsWith("\\") {
 			if cwd.Len() >= 2 && cwd.ByteAt(1) == b':' {
-				cwd.Slice(0, 2) + norm
+				cwd[0..2] + norm
 			} else {
 				cwd + norm
 			}
@@ -1206,7 +1209,7 @@ pub fun WriteArchive(tarPath: String, entries: List[Entry]) -> Unit ! String {
 	}
 	let bytes = try Encode(entries)
 	let tempPath = try NewTempArchivePath(tarPath)
-	if let .Err(e) = fs.WriteBytes(FsPath(tempPath), bytes) {
+	if let .Err(e) = fs.WriteBytes(FsPath(tempPath), bytes.AsSlice()) {
 		_ = fs.Remove(FsPath(tempPath))
 		return .Err("tar: failed to write archive file: " + tarPath + ": " + e.ToString())
 	}
@@ -1222,19 +1225,69 @@ pub fun ReadArchive(tarPath: String) -> List[Entry] ! String {
 	if tarPath.Len() == 0 || ContainsNul(tarPath) {
 		return .Err("tar: invalid archive file path")
 	}
-	if fs.IsDirectory(FsPath(tarPath)) {
+	if fs.IsDir(FsPath(tarPath)) {
 		return .Err("tar: archive path is a directory: " + tarPath)
 	}
-	var fh = match fs.File.Open(FsPath(tarPath)) {
-		.Ok(f) => f
+	let raw = match fs.ReadBytes(FsPath(tarPath)) {
+		.Ok(b) => b
 		.Err(e) => return .Err("tar: " + e.ToString())
 	}
-	defer fh.Close()
-	let raw = match fh.ReadAll() {
-		.Ok(s) => s
-		.Err(e) => return .Err("tar: " + e.ToString())
+	Decode(raw)
+}
+
+fun GuardExtractionDestination(destDir: String) -> Unit ! String {
+	match fs.Lstat(FsPath(destDir)) {
+		.Ok(m) => {
+			if m.isSymlink {
+				return .Err("tar: destination directory cannot be a symlink: " + destDir)
+			}
+			if !m.isDir {
+				return .Err("tar: destination path exists and is not a directory: " + destDir)
+			}
+		}
+		.Err(e) => {
+			if e.kind != .NotFound {
+				return .Err("tar: failed to inspect destination directory: " + destDir + ": " + e.ToString())
+			}
+		}
 	}
-	Decode(StringToBytes(raw))
+	.Ok(.())
+}
+
+fun GuardExtractionTarget(destDir: String, entryPath: String, isDirectory: Bool) -> Unit ! String {
+	let segs = CleanSafeSegments(entryPath)
+	let acc: List[String] = []
+	var i: I64 = 0
+	for i < segs.Len() {
+		acc.Push(segs[i])
+		let rel = JoinSegments(acc)
+		let full = JoinDestPath(destDir, rel)
+		match fs.Lstat(FsPath(full)) {
+			.Ok(m) => {
+				if m.isSymlink {
+					return .Err("tar: refusing to traverse or overwrite existing symlink: " + rel)
+				}
+				let isLast = i + 1 == segs.Len()
+				if isLast {
+					if isDirectory && !m.isDir {
+						return .Err("tar: existing non-directory blocks directory entry: " + rel)
+					}
+					if !isDirectory && m.isDir {
+						return .Err("tar: existing directory blocks file entry: " + rel)
+					}
+				} else if !m.isDir {
+					return .Err("tar: existing non-directory component blocks extraction: " + rel)
+				}
+			}
+			.Err(e) => {
+				if e.kind != .NotFound {
+					return .Err("tar: failed to inspect extraction target " + rel + ": " + e.ToString())
+				}
+			}
+		}
+		i += 1
+	}
+	.Ok(.())
 }
 
 /// Safely extracts `archiveBytes` into `destDir`, rejecting Tar-Slip (`..`, absolute, drive-prefixed) paths and any symlink escaping `destDir`. Returns the number of extracted entries.
@@ -1299,6 +1352,7 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 		}
 	}
 
+	try GuardExtractionDestination(destDir)
 	if let .Err(e) = fs.EnsureDir(FsPath(destDir)) {
 		return .Err("tar: failed to create destination directory: " + destDir + ": " + e.ToString())
 	}
@@ -1310,6 +1364,7 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 		let relPath = cleanPaths[idx]
 		let parentRel = cleanParentDirs[idx]
 		let fullPath = JoinDestPath(destDir, relPath)
+		try GuardExtractionTarget(destDir, relPath, entry.kind == .Directory)
 
 		if parentRel.Len() > 0 {
 			let fullParent = JoinDestPath(destDir, parentRel)
@@ -1325,7 +1380,7 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 				}
 			}
 			.Regular => {
-				if let .Err(e) = fs.WriteBytes(FsPath(fullPath), entry.data) {
+				if let .Err(e) = fs.WriteBytes(FsPath(fullPath), entry.data.AsSlice()) {
 					return .Err("tar: failed to write regular file: " + fullPath + ": " + e.ToString())
 				}
 			}
@@ -1333,7 +1388,7 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 				let segs = CleanSafeSegments(entry.path)
 				let resolvedRel = try ResolveSymlinkWithinRoot(ParentSegmentsOf(segs), entry.linkname, knownSymlinks, 0)
 				if let .Some(targetBytes) = regularPayloads.Get(resolvedRel) {
-					if let .Err(e) = fs.WriteBytes(FsPath(fullPath), targetBytes) {
+					if let .Err(e) = fs.WriteBytes(FsPath(fullPath), targetBytes.AsSlice()) {
 						return .Err("tar: failed to materialize symlink target: " + fullPath + ": " + e.ToString())
 					}
 				}

@@ -4,23 +4,24 @@ Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer,
 
 ## Features
 
-- **Zero Third-Party Dependencies; Pure Lin**: Pure Lin, depending only on the pure-Lin `lin-community/bytes` package for byte cloning/slicing/comparison helpers; built on Lin's standard library (`std.fs`, `std.os`, `std.rand`, `std.strings`, `std.time`). No FFI required.
+- **Pure Lin, Native 0.20.0 APIs**: Pure Lin built on Lin's standard library (`std.fs`, `std.os`, `std.rand`, `std.strings`, `std.time`), with the pure-Lin `lin-community/bytes` package used only by test fixtures. Production paths use native `List`/`Slice` bulk appends, `Slice[U8]` equality, and `String.FromBytes`. No FFI required.
 - **POSIX.1-1988 `ustar` Binary Encoder (`Encode`)**: Builds standard 512-byte header blocks (`ustar\0` version `00`), octal and GNU base-256 numeric fields, unsigned header checksums, 512-byte payload padding, and two 512-byte EOF zero blocks.
 - **Automatic Long Path & Link Handling**: Splits paths `> 100` bytes across `ustar` `prefix[155]` + `name[100]` when possible, and automatically falls back to GNU `././@LongLink` (`'L'` / `'K'`) extended headers for paths `> 255` bytes, unsplittable filenames, or long symlink targets.
 - **GNU, PAX & Legacy Decoder (`Decode`)**: Validates 512-byte header checksums (accepting both standard unsigned and legacy signed tar checksums), resolves `ustar` `prefix`, GNU `'L'`/`'K'` long name/link headers, and POSIX.1-2001 PAX `'x'`/`'g'` extended headers (`path`, `linkpath`, `size`, `uid`, `gid`, `mtime`, `uname`, `gname`), validates PAX record lengths and `size` overrides (rejecting malformed, negative, fractional, or overflowing sizes and unknown keys are ignored), stops cleanly on consecutive zero blocks, and rejects truncated payloads.
-- **Tar-Slip & Symlink Escape Protection**: `IsSafePath` and `ExtractToDir` perform pre-flight validation rejecting empty paths, NUL bytes, leading `/`, backslashes, Windows drive prefixes (`C:`), any `..` segment, and symlinks or symlink chains escaping `destDir`.
+- **Tar-Slip & Symlink Escape Protection**: `IsSafePath` and `ExtractToDir` perform pre-flight validation rejecting empty paths, NUL bytes, leading `/`, backslashes, Windows drive prefixes (`C:`), any `..` segment, unsupported hardlink (`'1'`) entries, and symlinks or symlink chains escaping `destDir`. Extraction additionally uses `fs.Lstat` to reject symlink destination directories, pre-existing symlink path components, symlink overwrite targets, and file/directory type conflicts before writing.
 - **Filesystem Helpers**: `WriteArchive`, `ReadArchive`, and `ExtractToDir` operating directly on raw binary `List[U8]` payloads (safe for `0x00..0xFF` bytes). `WriteArchive` writes to a unique temporary file in the destination directory and atomically renames it into place, cleaning up the temporary file on failure and leaving any existing destination untouched if encoding or writing fails.
 
 ## Performance Notes
 
-- `Encode` reuses a single 512-byte header buffer (`hdrBuf`) across entries. Payload and header block appends go through `AppendBytesAndPad512`/`AppendBlock`, which currently copy one byte at a time via `List.Push` because the standard `List[T]` has no reserve/preallocation or bulk-append API (tracked in workspace `LIN_ISSUES.md` `ISSUE-019`).
-- Output bytes, 512-byte padding, GNU long-name headers, and ustar layout are exact and covered by tests/`@Bench` (`lin bench .`); helpers can switch to bulk copy internally later without changing the public API.
+- `Encode` computes the exact total archive size up front (`EstimateEncodedSize`) and preallocates the output with `List[U8].WithCapacity`, while reusing one 512-byte header buffer and one zero block across entries. Header blocks, payloads, and 512-byte padding are appended in bulk via `Reserve` + `AppendSlice`/`AppendAll`; no byte-at-a-time push loop remains on the encode hot path.
+- `Decode` parses fixed header fields directly from `List[U8]` slices and converts non-empty strings with native `String.FromBytes`. GNU long-name/link and PAX metadata payloads are parsed in place without intermediate `List[U8]` copies, payload bytes are only materialized for regular entries, and `EqualBytes` uses native `Slice[U8]` value equality.
+- Extraction validates every target component with `fs.Lstat`; empty inputs, truncation, oversized declared sizes, malformed headers/PAX records, traversal paths, and symlink escapes are rejected before filesystem mutation. Performance is covered by `src/tar_bench_test.lin` (`lin bench . --samples 5 --time 200ms`).
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/tar" = "0.1.6"
+"lin-community/tar" = "0.1.7"
 ```
 
 ```bash
@@ -59,10 +60,10 @@ pub fun Main() -> I64 {
 	}
 
 	// Write archive to disk and safely extract into a target directory
-	if let .Err(_) = tar.WriteArchive("/tmp/demo-app.tar", entries) {
+	if let .Err(_) = tar.WriteArchive("demo-app.tar", entries) {
 		return 1
 	}
-	if let .Err(_) = tar.ExtractToDir(archiveBytes, "/tmp/demo-app-extracted") {
+	if let .Err(_) = tar.ExtractToDir(archiveBytes, "demo-app-extracted") {
 		return 1
 	}
 	0
