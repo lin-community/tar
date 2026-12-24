@@ -1,0 +1,207 @@
+//! Streaming `std.io` wrappers for `tar`.
+
+import std.io
+
+pub struct TarLimits {
+	pub maxArchiveBytes: I64 = 134_217_728
+	pub maxEntries: I64 = 16_384
+}
+
+pub struct EntryHeader {
+	pub path: String
+	pub kind: EntryKind
+	pub size: I64
+	pub mode: I64
+	pub uid: I64
+	pub gid: I64
+	pub mtime: I64
+	pub linkname: String
+}
+
+/// Bounded streaming tar reader backed by `std.io.Reader`.
+pub struct TarReader[R] {
+	inner: R
+	limits: TarLimits
+	loaded: Bool
+	entries: List[Entry]
+	index: I64
+	dataPos: I64
+	activeSize: I64
+}
+
+def[R] TarReader[R] where R: io.Reader {
+	/// Creates a streaming tar reader enforcing `limits`.
+	pub fun New(inner: R, limits: TarLimits) -> TarReader[R] {
+		TarReader[R]{
+			inner: inner
+			limits: limits
+			loaded: false
+			entries: []
+			index: -1
+			dataPos: 0
+			activeSize: 0
+		}
+	}
+
+	fun EnsureLoaded(var self) -> Unit ! TarError {
+		if self.loaded { return .Ok(.()) }
+		let raw: List[U8] = []
+		let chunk = List[U8].WithCapacity(16384)
+		for true {
+			chunk.Clear()
+			let n = match self.inner.Read(chunk, 16384) {
+				.Ok(v) => v
+				.Err(e) => {
+					if e.kind == .Interrupted { continue }
+					return .Err(TarError.New(.Io, "tar stream read failed: " + e.ToString()))
+				}
+			}
+			if n == 0 { break }
+			if raw.Len() + n > self.limits.maxArchiveBytes {
+				return .Err(TarError.New(.LimitExceeded, "tar stream exceeds maxArchiveBytes"))
+			}
+			raw.AppendSlice(chunk.AsSlice()[0..n])
+		}
+		let decoded = try DecodeChecked(raw)
+		if decoded.Len() > self.limits.maxEntries {
+			return .Err(TarError.New(.LimitExceeded, "tar stream exceeds maxEntries"))
+		}
+		for e in decoded {
+			if !IsSafePath(e.path) {
+				return .Err(TarError.New(.UnsafePath, "tar stream unsafe entry path: " + e.path))
+			}
+		}
+		self.entries = decoded
+		self.loaded = true
+		.Ok(.())
+	}
+
+	/// Advances to the next archive entry header, or `.None` at EOF.
+	pub fun Next(var self) -> ?EntryHeader ! TarError {
+		try self.EnsureLoaded()
+		let nextIdx = self.index + 1
+		if nextIdx >= self.entries.Len() { return .Ok(.None) }
+		self.index = nextIdx
+		self.dataPos = 0
+		let e = self.entries[nextIdx]
+		self.activeSize = e.data.Len()
+		.Ok(.Some(EntryHeader{
+			path: e.path
+			kind: e.kind
+			size: e.data.Len()
+			mode: e.mode
+			uid: e.uid
+			gid: e.gid
+			mtime: e.mtime
+			linkname: e.linkname
+		}))
+	}
+
+	/// Reads up to `max` bytes from the current entry's payload (`max == 0` returns `.Ok(0)`).
+	pub fun ReadData(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max <= 0 { return .Ok(0) }
+		if !self.loaded || self.index < 0 || self.index >= self.entries.Len() {
+			return .Ok(0)
+		}
+		let rem = self.activeSize - self.dataPos
+		if rem <= 0 { return .Ok(0) }
+		let take = if max < rem { max } else { rem }
+		let e = self.entries[self.index]
+		buf.AppendSlice(e.data.AsSlice()[self.dataPos..self.dataPos + take])
+		self.dataPos += take
+		.Ok(take)
+	}
+}
+
+/// Streaming tar writer emitting POSIX ustar archives into any `std.io.Writer`.
+pub struct TarWriter[W] {
+	inner: W
+	entries: List[Entry]
+	hasActive: Bool
+	activeHeader: EntryHeader
+	activeData: List[U8]
+}
+
+def[W] TarWriter[W] where W: io.Writer {
+	/// Creates a streaming tar writer targeting `inner`.
+	pub fun New(inner: W) -> TarWriter[W] {
+		TarWriter[W]{
+			inner: inner
+			entries: []
+			hasActive: false
+			activeHeader: EntryHeader{
+				path: ""
+				kind: .Regular
+				size: 0
+				mode: 0o644
+				uid: 0
+				gid: 0
+				mtime: 0
+				linkname: ""
+			}
+			activeData: []
+		}
+	}
+
+	fun FlushActive(var self) {
+		if !self.hasActive { return }
+		let h = self.activeHeader
+		let e = Entry{
+			path: h.path
+			kind: h.kind
+			data: self.activeData
+			mode: h.mode
+			uid: h.uid
+			gid: h.gid
+			mtime: h.mtime
+			uname: ""
+			gname: ""
+			linkname: h.linkname
+		}
+		self.entries.Push(e)
+		self.activeData = []
+		self.hasActive = false
+	}
+
+	/// Begins a new tar entry after rejecting unsafe paths.
+	pub fun WriteHeader(var self, header: EntryHeader) -> Unit ! TarError {
+		if !IsSafePath(header.path) {
+			return .Err(TarError.New(.UnsafePath, "tar writer unsafe entry path: " + header.path))
+		}
+		self.FlushActive()
+		self.activeHeader = header
+		self.activeData = []
+		self.hasActive = true
+		.Ok(.())
+	}
+
+	/// Appends payload bytes to the active entry.
+	pub fun WriteData(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		if data.Len() == 0 { return .Ok(0) }
+		if !self.hasActive {
+			return .Err(io.IoError.New(.InvalidInput, "tar writer: WriteData called before WriteHeader"))
+		}
+		self.activeData.AppendSlice(data)
+		.Ok(data.Len())
+	}
+
+	/// Finalizes the archive, writes it to `inner`, and returns the underlying writer.
+	pub fun Finish(var self) -> W ! TarError {
+		self.FlushActive()
+		let encoded = try EncodeChecked(self.entries)
+		let sl = encoded.AsSlice()
+		var off: I64 = 0
+		for off < sl.Len() {
+			let n = match self.inner.Write(sl[off..sl.Len()]) {
+				.Ok(v) => v
+				.Err(e) => {
+					if e.kind == .Interrupted { continue }
+					return .Err(TarError.New(.Io, "tar writer flush failed: " + e.ToString()))
+				}
+			}
+			if n <= 0 { return .Err(TarError.New(.Io, "tar writer short write")) }
+			off += n
+		}
+		.Ok(self.inner)
+	}
+}

@@ -1,0 +1,395 @@
+//! Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer, and safe filesystem extractor.
+
+import std.fs
+import std.os
+import std.rand
+import std.strings
+import std.time
+
+// POSIX.1-1988 ustar 512-byte header layout constants (IEEE Std 1003.1-1988).
+const BLOCK_SIZE: I64 = 512
+const EOF_ZERO_BLOCKS: I64 = 2
+const DEFAULT_FILE_MODE: I64 = 0o644
+const DEFAULT_DIR_MODE: I64 = 0o755
+const DEFAULT_SYMLINK_MODE: I64 = 0o777
+const MAX_SYMLINK_HOPS: I64 = 16
+
+const HDR_NAME_OFF: I64 = 0
+const HDR_NAME_LEN: I64 = 100
+const HDR_MODE_OFF: I64 = 100
+const HDR_MODE_LEN: I64 = 8
+const HDR_UID_OFF: I64 = 108
+const HDR_UID_LEN: I64 = 8
+const HDR_GID_OFF: I64 = 116
+const HDR_GID_LEN: I64 = 8
+const HDR_SIZE_OFF: I64 = 124
+const HDR_SIZE_LEN: I64 = 12
+const HDR_MTIME_OFF: I64 = 136
+const HDR_MTIME_LEN: I64 = 12
+const HDR_CHKSUM_OFF: I64 = 148
+const HDR_CHKSUM_LEN: I64 = 8
+const HDR_TYPEFLAG_OFF: I64 = 156
+const HDR_LINKNAME_OFF: I64 = 157
+const HDR_LINKNAME_LEN: I64 = 100
+const HDR_MAGIC_OFF: I64 = 257
+const HDR_MAGIC_LEN: I64 = 6
+const HDR_VERSION_OFF: I64 = 263
+const HDR_UNAME_OFF: I64 = 265
+const HDR_UNAME_LEN: I64 = 32
+const HDR_GNAME_OFF: I64 = 297
+const HDR_GNAME_LEN: I64 = 32
+const HDR_PREFIX_OFF: I64 = 345
+const HDR_PREFIX_LEN: I64 = 155
+const USTAR_MAX_PATH: I64 = 255
+const MAX_OCTAL_ACC: I64 = 0x0fffffffffffffff
+const MAX_PAX_REC_LEN: I64 = 100000000
+
+/// Converts the raw bytes of `s` into a `List[U8]`.
+pub fun StringToBytes(s: String) -> List[U8] {
+	let n = s.Len()
+	let out = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(s.Bytes())
+	}
+	out
+}
+
+/// Builds a `String` from raw `bytes` via the native `String.FromBytes` intrinsic.
+pub fun BytesToString(bytes: List[U8]) -> String {
+	if bytes.Len() == 0 { return "" }
+	String.FromBytes(bytes.AsSlice())
+}
+
+/// Returns `true` if byte lists `a` and `b` have identical length and contents.
+pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
+	a.AsSlice() == b.AsSlice()
+}
+
+fun ContainsNul(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == 0 as U8 { return true }
+		i += 1
+	}
+	false
+}
+
+/// Kind of an entry stored in a tar archive (`48` `'0'` regular, `53` `'5'` directory, `50` `'2'` symlink).
+pub enum(U8) EntryKind {
+	Regular = 48
+	Directory = 53
+	Symlink = 50
+}
+
+def EntryKind: ToString {
+	/// Formats the entry kind as a human-readable name.
+	pub fun ToString(self) -> String {
+		match self {
+			.Regular => "Regular"
+			.Directory => "Directory"
+			.Symlink => "Symlink"
+		}
+	}
+}
+
+def EntryKind {
+	/// Returns the POSIX `ustar` header `typeflag` byte (`'0'`, `'5'`, or `'2'`).
+	pub fun TypeFlag(self) -> U8 {
+		match self {
+			.Regular => b'0'
+			.Directory => b'5'
+			.Symlink => b'2'
+		}
+	}
+}
+
+/// Represents a single entry in a tar archive.
+pub struct Entry {
+	pub path: String
+	pub kind: EntryKind = .Regular
+	pub mode: I64 = 0o644
+	pub uid: I64 = 0
+	pub gid: I64 = 0
+	pub mtime: I64 = 0
+	pub uname: String = ""
+	pub gname: String = ""
+	pub linkname: String = ""
+	pub data: List[U8] = []
+}
+
+def Entry {
+	/// Decodes the entry's raw byte payload into a `String`.
+	pub fun Text(self) -> String {
+		BytesToString(self.data)
+	}
+
+	/// Returns the payload size of the entry in bytes.
+
+	pub fun Size(self) -> I64 {
+		self.data.Len()
+	}
+
+	/// Creates a regular file entry (`mode = 0o644`) from UTF-8/raw `content`.
+
+	pub fun File(path: String, content: String) -> Entry {
+		Entry{
+			path: path
+			kind: .Regular
+			mode: DEFAULT_FILE_MODE
+			data: StringToBytes(content)
+		}
+	}
+
+	/// Creates a regular file entry from raw `data` bytes and explicit POSIX `mode`.
+
+	pub fun Bytes(path: String, data: List[U8], mode: I64) -> Entry {
+		Entry{
+			path: path
+			kind: .Regular
+			mode: mode
+			data: CloneBytes(data)
+		}
+	}
+
+	/// Creates a directory entry (`mode = 0o755`).
+
+	pub fun Dir(path: String) -> Entry {
+		let empty: List[U8] = []
+		Entry{
+			path: path
+			kind: .Directory
+			mode: DEFAULT_DIR_MODE
+			data: empty
+		}
+	}
+
+	/// Creates a symbolic link entry (`mode = 0o777`) pointing to `target`.
+
+	pub fun Symlink(path: String, target: String) -> Entry {
+		let empty: List[U8] = []
+		Entry{
+			path: path
+			kind: .Symlink
+			mode: DEFAULT_SYMLINK_MODE
+			linkname: target
+			data: empty
+		}
+	}
+}
+
+fun CloneBytes(data: List[U8]) -> List[U8] {
+	let n = data.Len()
+	let out = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(data[0..n])
+	}
+	out
+}
+
+fun CopyBytesRange(data: List[U8], start: I64, endExclusive: I64) -> List[U8] {
+	if start < 0 || endExclusive <= start || start >= data.Len() { return [] }
+	let end = if endExclusive > data.Len() { data.Len() } else { endExclusive }
+	let n = end - start
+	let out = List[U8].WithCapacity(n)
+	out.AppendSlice(data[start..end])
+	out
+}
+
+fun NewZeroBlock() -> List[U8] {
+	let blk = List[U8].WithCapacity(BLOCK_SIZE)
+	var i: I64 = 0
+	for i < BLOCK_SIZE {
+		blk.Push(0 as U8)
+		i += 1
+	}
+	blk
+}
+
+fun ResetZeroBlock(blk: List[U8]) {
+	var i: I64 = 0
+	for i < BLOCK_SIZE {
+		blk.Set(i, 0 as U8)
+		i += 1
+	}
+}
+
+fun WriteStringField(hdr: List[U8], offset: I64, maxLen: I64, s: String) {
+	let limit = if s.Len() < maxLen { s.Len() } else { maxLen }
+	var i: I64 = 0
+	for i < limit {
+		hdr.Set(offset + i, s.ByteAt(i))
+		i += 1
+	}
+}
+
+fun WriteNumericField(hdr: List[U8], offset: I64, width: I64, value: I64) -> Unit ! String {
+	if value < 0 { return .Err("tar: negative numeric header value") }
+	let octDigits = width - 1
+	let maxOctal = (1 << octDigits * 3) - 1
+	if value <= maxOctal {
+		var rem = value
+		var idx = octDigits - 1
+		for idx >= 0 {
+			hdr.Set(offset + idx, (b'0' as I64 + (rem & 7)) as U8)
+			rem = rem >> 3
+			idx -= 1
+		}
+		hdr.Set(offset + width - 1, 0 as U8)
+		return .Ok(.())
+	}
+	// GNU/STAR base-256 big-endian extension for large positive integers
+	var rem = value as U64
+	var idx = width - 1
+	for idx >= 1 {
+		hdr.Set(offset + idx, (rem & 0xff as U64) as U8)
+		rem = rem >> 8 as U64
+		idx -= 1
+	}
+	if rem > 0x3f as U64 {
+		return .Err("tar: numeric field exceeds base-256 capacity")
+	}
+	hdr.Set(offset, (0x80 as U64 | rem) as U8)
+	.Ok(.())
+}
+
+fun FinalizeHeaderChecksum(hdr: List[U8]) {
+	var i: I64 = HDR_CHKSUM_OFF
+	for i < HDR_CHKSUM_OFF + HDR_CHKSUM_LEN {
+		hdr.Set(i, b' ')
+		i += 1
+	}
+	var sum: I64 = 0
+	i = 0
+	for i < BLOCK_SIZE {
+		sum += hdr[i] as I64
+		i += 1
+	}
+	var rem = sum
+	var idx: I64 = 5
+	for idx >= 0 {
+		hdr.Set(HDR_CHKSUM_OFF + idx, (b'0' as I64 + (rem & 7)) as U8)
+		rem = rem >> 3
+		idx -= 1
+	}
+	hdr.Set(HDR_CHKSUM_OFF + 6, 0 as U8)
+	hdr.Set(HDR_CHKSUM_OFF + 7, b' ')
+}
+
+fun SplitUstarPath(path: String) -> struct(Bool, String, String) {
+	if path.Len() <= HDR_NAME_LEN { return .(true, "", path) }
+	if path.Len() > USTAR_MAX_PATH { return .(false, "", "") }
+	var maxSlash = path.Len() - 2
+	if maxSlash > HDR_PREFIX_LEN {
+		maxSlash = HDR_PREFIX_LEN
+	}
+	var i = maxSlash
+	for i >= 1 {
+		if path.ByteAt(i) == b'/' {
+			let remLen = path.Len() - i - 1
+			if remLen >= 1 && remLen <= HDR_NAME_LEN {
+				return .(true, path[0..i], path[i + 1..path.Len()])
+			}
+		}
+		i -= 1
+	}
+	.(false, "", "")
+}
+
+fun PaddedBlockSize(n: I64) -> I64 ! String {
+	if n < 0 { return .Err("tar: negative payload size") }
+	if n > 0x7fffffffffffffff - (BLOCK_SIZE - 1) {
+		return .Err("tar: archive size overflow")
+	}
+	.Ok((n + BLOCK_SIZE - 1) / BLOCK_SIZE * BLOCK_SIZE)
+}
+
+fun NulTerminatedLength(n: I64) -> I64 ! String {
+	if n < 0 || n >= 0x7fffffffffffffff {
+		return .Err("tar: archive size overflow")
+	}
+	.Ok(n + 1)
+}
+
+fun CheckedAddSize(total: I64, add: I64) -> I64 ! String {
+	if add < 0 || total > 0x7fffffffffffffff - add {
+		return .Err("tar: archive size overflow")
+	}
+	.Ok(total + add)
+}
+
+fun EstimateEncodedSize(entries: List[Entry]) -> I64 ! String {
+	var total: I64 = BLOCK_SIZE * EOF_ZERO_BLOCKS
+	for entry in entries {
+		if entry.kind == .Symlink && entry.linkname.Len() > HDR_LINKNAME_LEN {
+			let linkBytes = try NulTerminatedLength(entry.linkname.Len())
+			total = try CheckedAddSize(total, BLOCK_SIZE)
+			total = try CheckedAddSize(total, try PaddedBlockSize(linkBytes))
+		}
+		let split = SplitUstarPath(entry.path)
+		if !split.0 {
+			let pathBytes = try NulTerminatedLength(entry.path.Len())
+			total = try CheckedAddSize(total, BLOCK_SIZE)
+			total = try CheckedAddSize(total, try PaddedBlockSize(pathBytes))
+		}
+		total = try CheckedAddSize(total, BLOCK_SIZE)
+		if entry.kind == .Regular && entry.data.Len() > 0 {
+			total = try CheckedAddSize(total, try PaddedBlockSize(entry.data.Len()))
+		}
+	}
+	.Ok(total)
+}
+
+fun AppendPayloadAndPad512(out: List[U8], payload: List[U8], zeroBlock: List[U8]) {
+	let rem = payload.Len() % BLOCK_SIZE
+	let pad = if rem != 0 { BLOCK_SIZE - rem } else { 0 }
+	out.Reserve(payload.Len() + pad)
+	out.AppendAll(payload)
+	if pad > 0 {
+		out.AppendSlice(zeroBlock[0..pad])
+	}
+}
+
+fun AppendBytesAndPad512(out: List[U8], payload: List[U8]) {
+	let zeroBlock = NewZeroBlock()
+	AppendPayloadAndPad512(out, payload, zeroBlock)
+}
+
+fun WriteUstarHeaderInto(hdr: List[U8], name: String, prefix: String, mode: I64, uid: I64, gid: I64, size: I64, mtime: I64, typeFlag: U8, linkname: String, uname: String, gname: String) -> Unit ! String {
+	ResetZeroBlock(hdr)
+	WriteStringField(hdr, HDR_NAME_OFF, HDR_NAME_LEN, name)
+	try WriteNumericField(hdr, HDR_MODE_OFF, HDR_MODE_LEN, mode & 0o7777777)
+	try WriteNumericField(hdr, HDR_UID_OFF, HDR_UID_LEN, uid)
+	try WriteNumericField(hdr, HDR_GID_OFF, HDR_GID_LEN, gid)
+	try WriteNumericField(hdr, HDR_SIZE_OFF, HDR_SIZE_LEN, size)
+	try WriteNumericField(hdr, HDR_MTIME_OFF, HDR_MTIME_LEN, mtime)
+	hdr.Set(HDR_TYPEFLAG_OFF, typeFlag)
+	WriteStringField(hdr, HDR_LINKNAME_OFF, HDR_LINKNAME_LEN, linkname)
+	// POSIX.1-1988 ustar\0 magic + "00" version
+	WriteStringField(hdr, HDR_MAGIC_OFF, HDR_MAGIC_LEN, "ustar")
+	hdr.Set(HDR_MAGIC_OFF + 5, 0 as U8)
+	hdr.Set(HDR_VERSION_OFF, b'0')
+	hdr.Set(HDR_VERSION_OFF + 1, b'0')
+	WriteStringField(hdr, HDR_UNAME_OFF, HDR_UNAME_LEN, uname)
+	WriteStringField(hdr, HDR_GNAME_OFF, HDR_GNAME_LEN, gname)
+	WriteStringField(hdr, HDR_PREFIX_OFF, HDR_PREFIX_LEN, prefix)
+	FinalizeHeaderChecksum(hdr)
+	.Ok(.())
+}
+
+fun AppendBlock(out: List[U8], blk: List[U8]) {
+	out.Reserve(BLOCK_SIZE)
+	out.AppendSlice(blk[0..BLOCK_SIZE])
+}
+
+fun AppendGnuLongHeader(out: List[U8], hdrBuf: List[U8], zeroBlock: List[U8], typeFlag: U8, text: String) -> Unit ! String {
+	let n = text.Len()
+	let payload = List[U8].WithCapacity(n + 1)
+	if n > 0 {
+		payload.AppendSlice(text.Bytes())
+	}
+	payload.Push(0 as U8)
+	try WriteUstarHeaderInto(hdrBuf, "././@LongLink", "", DEFAULT_FILE_MODE, 0, 0, payload.Len(), 0, typeFlag, "", "", "")
+	AppendBlock(out, hdrBuf)
+	AppendPayloadAndPad512(out, payload, zeroBlock)
+	.Ok(.())
+}

@@ -1,0 +1,286 @@
+import std.fs
+import std.os
+import std.rand
+import std.strings
+import std.time
+
+/// Decodes a tar archive byte stream into a list of `Entry` values (supporting POSIX `ustar` `prefix`, GNU `'L'`/`'K'` long names/links, PAX `'x'`/`'g'` extended headers, and both unsigned and legacy signed header checksums).
+pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
+	let entries: List[Entry] = []
+	if archiveBytes.Len() == 0 { return .Ok(entries) }
+
+	var globalPax: Map[String, String] = [:]
+	var nextPax: Map[String, String] = [:]
+	var hasNextPax = false
+	var nextGnuPath: ?String = .None
+	var nextGnuLink: ?String = .None
+
+	var off: I64 = 0
+	for off < archiveBytes.Len() {
+		if off + BLOCK_SIZE > archiveBytes.Len() {
+			return .Err("tar: truncated header block")
+		}
+
+		if IsZeroBlock(archiveBytes, off) {
+			if hasNextPax || nextGnuPath != .None || nextGnuLink != .None {
+				return .Err("tar: unexpected EOF zero block after extended header")
+			}
+			if off + BLOCK_SIZE * 2 <= archiveBytes.Len() {
+				if IsZeroBlock(archiveBytes, off + BLOCK_SIZE) { return .Ok(entries) }
+				return .Err("tar: invalid lone zero block before non-zero data")
+			}
+			if off + BLOCK_SIZE == archiveBytes.Len() { return .Ok(entries) }
+			return .Err("tar: truncated trailing zero block")
+		}
+
+		try VerifyHeaderChecksum(archiveBytes, off)
+
+		let rawName = ReadCStringField(archiveBytes, off, HDR_NAME_OFF, HDR_NAME_LEN)
+		let mode = try ParseNumericField(archiveBytes, off, HDR_MODE_OFF, HDR_MODE_LEN, false)
+		let hdrUid = try ParseNumericField(archiveBytes, off, HDR_UID_OFF, HDR_UID_LEN, false)
+		let hdrGid = try ParseNumericField(archiveBytes, off, HDR_GID_OFF, HDR_GID_LEN, false)
+		let hdrSize = try ParseNumericField(archiveBytes, off, HDR_SIZE_OFF, HDR_SIZE_LEN, false)
+		let hdrMtime = try ParseNumericField(archiveBytes, off, HDR_MTIME_OFF, HDR_MTIME_LEN, false)
+		let typeFlag = archiveBytes[off + HDR_TYPEFLAG_OFF]
+		let hdrLinkname = ReadCStringField(archiveBytes, off, HDR_LINKNAME_OFF, HDR_LINKNAME_LEN)
+		let hdrUname = ReadCStringField(archiveBytes, off, HDR_UNAME_OFF, HDR_UNAME_LEN)
+		let hdrGname = ReadCStringField(archiveBytes, off, HDR_GNAME_OFF, HDR_GNAME_LEN)
+
+		var uid = hdrUid
+		var gid = hdrGid
+		var size = hdrSize
+		var mtime = hdrMtime
+		var linkname = hdrLinkname
+		var uname = hdrUname
+		var gname = hdrGname
+
+		let isMetaHeader = typeFlag == b'L' || typeFlag == b'K' || typeFlag == b'x' || typeFlag == b'X' || typeFlag == b'g'
+		if !isMetaHeader {
+			if let .Some(gSizeStr) = globalPax.Get("size") {
+				if gSizeStr.Len() > 0 {
+					if let .Some(v) = ParsePaxUnsignedInt(gSizeStr) {
+						size = v
+					} else {
+						return .Err("tar: invalid global PAX size value")
+					}
+				}
+			}
+			if hasNextPax {
+				if let .Some(pSizeStr) = nextPax.Get("size") {
+					if pSizeStr.Len() == 0 {
+						size = hdrSize
+					} else {
+						if let .Some(v) = ParsePaxUnsignedInt(pSizeStr) {
+							size = v
+						} else {
+							return .Err("tar: invalid PAX size value")
+						}
+					}
+				}
+			}
+		}
+
+		if size < 0 { return .Err("tar: negative entry size") }
+		let dataStart = off + BLOCK_SIZE
+		if size > archiveBytes.Len() - dataStart {
+			return .Err("tar: truncated entry payload")
+		}
+		let paddedSize = try PaddedBlockSize(size)
+		if paddedSize > archiveBytes.Len() - dataStart {
+			return .Err("tar: truncated entry block padding")
+		}
+
+		off = dataStart + paddedSize
+
+		if typeFlag == b'L' {
+			nextGnuPath = .Some(TrimTrailingNulsRangeToString(archiveBytes, dataStart, size))
+			continue
+		}
+		if typeFlag == b'K' {
+			nextGnuLink = .Some(TrimTrailingNulsRangeToString(archiveBytes, dataStart, size))
+			continue
+		}
+		if typeFlag == b'x' || typeFlag == b'X' {
+			let parsed = try ParsePaxRecords(archiveBytes, dataStart, size)
+			for k in parsed.Keys() {
+				if let .Some(v) = parsed.Get(k) {
+					if k == "size" {
+						try ValidatePaxSizeValue(v)
+					}
+					nextPax.Set(k, v)
+				}
+			}
+			hasNextPax = true
+			continue
+		}
+		if typeFlag == b'g' {
+			let parsed = try ParsePaxRecords(archiveBytes, dataStart, size)
+			for k in parsed.Keys() {
+				if let .Some(v) = parsed.Get(k) {
+					if k == "size" {
+						try ValidatePaxSizeValue(v)
+					}
+					if v.Len() == 0 {
+						_ = globalPax.Delete(k)
+					} else {
+						globalPax.Set(k, v)
+					}
+				}
+			}
+			continue
+		}
+
+		var ustarPath = rawName
+		if IsPosixUstarMagic(archiveBytes, dataStart - BLOCK_SIZE) {
+			let prefix = ReadCStringField(archiveBytes, dataStart - BLOCK_SIZE, HDR_PREFIX_OFF, HDR_PREFIX_LEN)
+			if prefix.Len() > 0 {
+				ustarPath = if rawName.Len() > 0 { prefix + "/" + rawName } else { prefix }
+			}
+		}
+		var resolvedPath = ustarPath
+
+		// Apply metadata overrides: global PAX < GNU L/K < per-entry PAX
+		if let .Some(gp) = globalPax.Get("path") {
+			resolvedPath = gp
+		}
+		if let .Some(gl) = globalPax.Get("linkpath") {
+			linkname = gl
+		}
+		if let .Some(gu) = globalPax.Get("uname") {
+			uname = gu
+		}
+		if let .Some(gg) = globalPax.Get("gname") {
+			gname = gg
+		}
+		if let .Some(gUidStr) = globalPax.Get("uid") {
+			if let .Some(v) = ParsePaxUnsignedInt(gUidStr) {
+				uid = v
+			}
+		}
+		if let .Some(gGidStr) = globalPax.Get("gid") {
+			if let .Some(v) = ParsePaxUnsignedInt(gGidStr) {
+				gid = v
+			}
+		}
+		if let .Some(gMtimeStr) = globalPax.Get("mtime") {
+			if let .Some(v) = ParsePaxInt(gMtimeStr) {
+				mtime = v
+			}
+		}
+
+		if let .Some(gnuP) = nextGnuPath {
+			resolvedPath = gnuP
+		}
+		if let .Some(gnuL) = nextGnuLink {
+			linkname = gnuL
+		}
+
+		if hasNextPax {
+			if let .Some(pp) = nextPax.Get("path") {
+				resolvedPath = if pp.Len() > 0 { pp } else { ustarPath }
+			}
+			if let .Some(pl) = nextPax.Get("linkpath") {
+				linkname = if pl.Len() > 0 { pl } else { hdrLinkname }
+			}
+			if let .Some(pu) = nextPax.Get("uname") {
+				uname = if pu.Len() > 0 { pu } else { hdrUname }
+			}
+			if let .Some(pg) = nextPax.Get("gname") {
+				gname = if pg.Len() > 0 { pg } else { hdrGname }
+			}
+			if let .Some(pUidStr) = nextPax.Get("uid") {
+				if pUidStr.Len() == 0 {
+					uid = hdrUid
+				} else {
+					if let .Some(v) = ParsePaxUnsignedInt(pUidStr) {
+						uid = v
+					}
+				}
+			}
+			if let .Some(pGidStr) = nextPax.Get("gid") {
+				if pGidStr.Len() == 0 {
+					gid = hdrGid
+				} else {
+					if let .Some(v) = ParsePaxUnsignedInt(pGidStr) {
+						gid = v
+					}
+				}
+			}
+			if let .Some(pMtimeStr) = nextPax.Get("mtime") {
+				if pMtimeStr.Len() == 0 {
+					mtime = hdrMtime
+				} else {
+					if let .Some(v) = ParsePaxInt(pMtimeStr) {
+						mtime = v
+					}
+				}
+			}
+		}
+
+		nextPax = [:]
+		hasNextPax = false
+		nextGnuPath = .None
+		nextGnuLink = .None
+
+		if resolvedPath.Len() == 0 { return .Err("tar: decoded entry has empty path") }
+
+		var kind: EntryKind = .Regular
+		if typeFlag == b'0' || typeFlag == b'7' {
+			kind = .Regular
+		} else if typeFlag == 0 as U8 {
+			if size == 0 && resolvedPath.EndsWith("/") {
+				kind = .Directory
+			} else {
+				kind = .Regular
+			}
+		} else if typeFlag == b'5' {
+			kind = .Directory
+		} else if typeFlag == b'2' {
+			kind = .Symlink
+		} else {
+			return .Err("tar: unsupported entry typeflag: ${typeFlag as I64}")
+		}
+
+		let entryData: List[U8] = if kind == .Regular && size > 0 { CopyBytesRange(archiveBytes, dataStart, dataStart + size) } else { [] }
+		entries.Push(Entry{
+			path: resolvedPath
+			kind: kind
+			mode: mode
+			uid: uid
+			gid: gid
+			mtime: mtime
+			uname: uname
+			gname: gname
+			linkname: linkname
+			data: entryData
+		})
+	}
+
+	if hasNextPax || nextGnuPath != .None || nextGnuLink != .None {
+		return .Err("tar: unexpected EOF after extended header")
+	}
+	.Ok(entries)
+}
+
+fun SplitSlashSegments(p: String) -> List[String] {
+	let segs: List[String] = []
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= p.Len() {
+		if i == p.Len() || p.ByteAt(i) == b'/' {
+			segs.Push(p[start..i])
+			start = i + 1
+		}
+		i += 1
+	}
+	segs
+}
+
+fun SegmentContainsColon(seg: String) -> Bool {
+	var i: I64 = 0
+	for i < seg.Len() {
+		if seg.ByteAt(i) == b':' { return true }
+		i += 1
+	}
+	false
+}

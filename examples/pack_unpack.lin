@@ -1,0 +1,21 @@
+import tar
+
+pub fun Main() -> I64 {
+	let entry = tar.Entry.File("demo/hello.txt", "hello tar")
+	let archive = match tar.EncodeChecked([entry]) {
+		.Ok(b) => b
+		.Err(e) => {
+			Println("encode error: " + e.ToString())
+			return 1
+		}
+	}
+	let decoded = match tar.DecodeChecked(archive) {
+		.Ok(es) => es
+		.Err(e) => {
+			Println("decode error: " + e.ToString())
+			return 1
+		}
+	}
+	Println("entries=" + decoded.Len().ToString() + " first=" + decoded[0].path)
+	0
+}

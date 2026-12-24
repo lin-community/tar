@@ -1,0 +1,78 @@
+//! Structured error types and `*Checked` wrappers for `tar`.
+
+pub enum TarErrorKind {
+	Truncated
+	InvalidHeader
+	InvalidChecksum
+	UnsafePath
+	LimitExceeded
+	Io
+}
+
+def TarErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Truncated => "truncated"
+			.InvalidHeader => "invalid_header"
+			.InvalidChecksum => "invalid_checksum"
+			.UnsafePath => "unsafe_path"
+			.LimitExceeded => "limit_exceeded"
+			.Io => "io"
+		}
+	}
+}
+
+pub struct TarError {
+	pub kind: TarErrorKind
+	pub message: String
+}
+
+def TarError {
+	pub fun New(kind: TarErrorKind, message: String) -> TarError {
+		TarError{ kind: kind; message: message }
+	}
+}
+
+def TarError: ToString {
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+fun ClassifyTarError(msg: String) -> TarError {
+	if msg.Contains("unsafe") || msg.Contains("escapes") || msg.Contains("traversal") {
+		return TarError.New(.UnsafePath, msg)
+	}
+	if msg.Contains("checksum") { return TarError.New(.InvalidChecksum, msg) }
+	if msg.Contains("truncated") || msg.Contains("unexpected EOF") {
+		return TarError.New(.Truncated, msg)
+	}
+	if msg.Contains("exceed") || msg.Contains("limit") {
+		return TarError.New(.LimitExceeded, msg)
+	}
+	TarError.New(.InvalidHeader, msg)
+}
+
+/// Encodes `entries` into a POSIX ustar archive, returning a structured `TarError`.
+pub fun EncodeChecked(entries: List[Entry]) -> List[U8] ! TarError {
+	match Encode(entries) {
+		.Ok(b) => .Ok(b)
+		.Err(msg) => .Err(ClassifyTarError(msg))
+	}
+}
+
+/// Decodes `archiveBytes` into entries, returning a structured `TarError`.
+pub fun DecodeChecked(archiveBytes: List[U8]) -> List[Entry] ! TarError {
+	match Decode(archiveBytes) {
+		.Ok(es) => .Ok(es)
+		.Err(msg) => .Err(ClassifyTarError(msg))
+	}
+}
+
+/// Safely extracts `archiveBytes` into `destDir`, returning a structured `TarError`.
+pub fun ExtractToDirChecked(archiveBytes: List[U8], destDir: String) -> I64 ! TarError {
+	match ExtractToDir(archiveBytes, destDir) {
+		.Ok(n) => .Ok(n)
+		.Err(msg) => .Err(ClassifyTarError(msg))
+	}
+}

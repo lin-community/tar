@@ -1,0 +1,102 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.io
+import std.testing
+
+struct TarMemReader {
+	data: List[U8]
+	pos: I64
+	chunk: I64
+}
+
+def TarMemReader: io.Reader {
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max <= 0 { return .Ok(0) }
+		let rem = self.data.Len() - self.pos
+		if rem <= 0 { return .Ok(0) }
+		var take = max
+		if self.chunk < take {
+			take = self.chunk
+		}
+		if rem < take {
+			take = rem
+		}
+		buf.AppendSlice(self.data.AsSlice()[self.pos..self.pos + take])
+		self.pos += take
+		.Ok(take)
+	}
+}
+
+struct TarMemWriter {
+	data: List[U8]
+}
+
+def TarMemWriter: io.Writer {
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		self.data.AppendSlice(data)
+		.Ok(data.Len())
+	}
+}
+
+@Test
+fun TestTarStreamRoundTripAndUnsafeRejection(t: ^testing.Test) {
+	var tw = TarWriter[TarMemWriter].New(TarMemWriter{ data: [] })
+	// Unsafe path must be rejected before writing.
+	t.Assert(tw.WriteHeader(EntryHeader{
+		path: "../evil"
+		kind: .Regular
+		size: 1
+		mode: 0o644
+		uid: 0
+		gid: 0
+		mtime: 0
+		linkname: ""
+	}).IsErr(), "traversal path must fail")
+	t.Assert(tw.WriteHeader(EntryHeader{
+		path: "hello.txt"
+		kind: .Regular
+		size: 5
+		mode: 0o644
+		uid: 0
+		gid: 0
+		mtime: 0
+		linkname: ""
+	}).IsOk(), "header")
+	t.Assert(tw.WriteData("hello".Bytes()).IsOk(), "data")
+	let w = match tw.Finish() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("finish failed: " + e.ToString())
+			return
+		}
+	}
+
+	var tr = TarReader[TarMemReader].New(TarMemReader{ data: w.data; pos: 0; chunk: 37 }, TarLimits{})
+	let h = match tr.Next() {
+		.Ok(.Some(v)) => v
+		_ => {
+			t.Fail("expected first entry")
+			return
+		}
+	}
+	t.Equal(h.path, "hello.txt")
+	t.Equal(h.size, 5)
+	let buf: List[U8] = []
+	t.Equal(match tr.ReadData(buf, 0) {
+		.Ok(v) => v
+		.Err(_) => -1
+	}, 0)
+	let n = match tr.ReadData(buf, 16) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("read failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(n, 5)
+	t.Equal(String.FromBytes(buf.AsSlice()), "hello")
+	t.Assert(match tr.Next() {
+		.Ok(.None) => true
+		_ => false
+	}, "expected EOF")
+}
