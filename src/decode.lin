@@ -5,7 +5,7 @@ import std.strings
 import std.time
 
 /// Decodes a tar archive byte stream into a list of `Entry` values (supporting POSIX `ustar` `prefix`, GNU `'L'`/`'K'` long names/links, PAX `'x'`/`'g'` extended headers, and both unsigned and legacy signed header checksums).
-pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
+pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! TarError {
 	let entries: List[Entry] = []
 	if archiveBytes.Len() == 0 { return .Ok(entries) }
 
@@ -18,19 +18,19 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 	var off: I64 = 0
 	for off < archiveBytes.Len() {
 		if off + BLOCK_SIZE > archiveBytes.Len() {
-			return .Err("tar: truncated header block")
+			return .Err(TarError.New(.Truncated, "tar: truncated header block"))
 		}
 
 		if IsZeroBlock(archiveBytes, off) {
 			if hasNextPax || nextGnuPath != .None || nextGnuLink != .None {
-				return .Err("tar: unexpected EOF zero block after extended header")
+				return .Err(TarError.New(.Truncated, "tar: unexpected EOF zero block after extended header"))
 			}
 			if off + BLOCK_SIZE * 2 <= archiveBytes.Len() {
 				if IsZeroBlock(archiveBytes, off + BLOCK_SIZE) { return .Ok(entries) }
-				return .Err("tar: invalid lone zero block before non-zero data")
+				return .Err(TarError.New(.InvalidHeader, "tar: invalid lone zero block before non-zero data"))
 			}
 			if off + BLOCK_SIZE == archiveBytes.Len() { return .Ok(entries) }
-			return .Err("tar: truncated trailing zero block")
+			return .Err(TarError.New(.Truncated, "tar: truncated trailing zero block"))
 		}
 
 		try VerifyHeaderChecksum(archiveBytes, off)
@@ -61,7 +61,7 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 					if let .Some(v) = ParsePaxUnsignedInt(gSizeStr) {
 						size = v
 					} else {
-						return .Err("tar: invalid global PAX size value")
+						return .Err(TarError.New(.InvalidHeader, "tar: invalid global PAX size value"))
 					}
 				}
 			}
@@ -73,21 +73,23 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 						if let .Some(v) = ParsePaxUnsignedInt(pSizeStr) {
 							size = v
 						} else {
-							return .Err("tar: invalid PAX size value")
+							return .Err(TarError.New(.InvalidHeader, "tar: invalid PAX size value"))
 						}
 					}
 				}
 			}
 		}
 
-		if size < 0 { return .Err("tar: negative entry size") }
+		if size < 0 {
+			return .Err(TarError.New(.InvalidHeader, "tar: negative entry size"))
+		}
 		let dataStart = off + BLOCK_SIZE
 		if size > archiveBytes.Len() - dataStart {
-			return .Err("tar: truncated entry payload")
+			return .Err(TarError.New(.Truncated, "tar: truncated entry payload"))
 		}
 		let paddedSize = try PaddedBlockSize(size)
 		if paddedSize > archiveBytes.Len() - dataStart {
-			return .Err("tar: truncated entry block padding")
+			return .Err(TarError.New(.Truncated, "tar: truncated entry block padding"))
 		}
 
 		off = dataStart + paddedSize
@@ -222,7 +224,9 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 		nextGnuPath = .None
 		nextGnuLink = .None
 
-		if resolvedPath.Len() == 0 { return .Err("tar: decoded entry has empty path") }
+		if resolvedPath.Len() == 0 {
+			return .Err(TarError.New(.InvalidHeader, "tar: decoded entry has empty path"))
+		}
 
 		var kind: EntryKind = .Regular
 		if typeFlag == b'0' || typeFlag == b'7' {
@@ -238,7 +242,7 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 		} else if typeFlag == b'2' {
 			kind = .Symlink
 		} else {
-			return .Err("tar: unsupported entry typeflag: ${typeFlag as I64}")
+			return .Err(TarError.New(.InvalidHeader, "tar: unsupported entry typeflag: ${typeFlag as I64}"))
 		}
 
 		let entryData: List[U8] = if kind == .Regular && size > 0 { CopyBytesRange(archiveBytes, dataStart, dataStart + size) } else { [] }
@@ -257,7 +261,7 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! String {
 	}
 
 	if hasNextPax || nextGnuPath != .None || nextGnuLink != .None {
-		return .Err("tar: unexpected EOF after extended header")
+		return .Err(TarError.New(.Truncated, "tar: unexpected EOF after extended header"))
 	}
 	.Ok(entries)
 }

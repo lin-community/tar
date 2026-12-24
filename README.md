@@ -4,7 +4,9 @@ Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer,
 
 ## Features
 
-- **Pure Lin, Native 0.20.0 APIs**: Pure Lin built on Lin's standard library (`std.fs`, `std.os`, `std.rand`, `std.strings`, `std.time`), with the pure-Lin `lin-community/bytes` package used only by test fixtures. Production paths use native `List`/`Slice` bulk appends, `Slice[U8]` equality, and `String.FromBytes`. No FFI required.
+- **Pure Lin, Native 0.21.0 APIs**: Pure Lin built on Lin's standard library (`std.fs`, `std.io`, `std.os`, `std.rand`, `std.strings`, `std.time`), with the pure-Lin `lin-community/bytes` package used only by test fixtures. Production paths use native `List`/`Slice` bulk appends, `Slice[U8]` equality, and `String.FromBytes`. No FFI required.
+- **Structured `TarError` API (`0.2.0`)**: `Encode`, `Decode`, `WriteArchive`, `ReadArchive`, and `ExtractToDir` directly return `! TarError` with `TarErrorKind` (`InvalidInput`, `Truncated`, `InvalidHeader`, `InvalidChecksum`, `UnsafePath`, `LimitExceeded`, `Io`). Both `TarErrorKind` and `TarError` implement `Eq` and `ToString`. `EncodeChecked`, `DecodeChecked`, and `ExtractToDirChecked` remain as thin compatibility aliases.
+- **Streaming `std.io` Wrappers**: `TarReader[R]` and `TarWriter[W]` enforce `IsSafePath` and configurable `TarLimits` (`maxArchiveBytes`, `maxEntries`).
 - **POSIX.1-1988 `ustar` Binary Encoder (`Encode`)**: Builds standard 512-byte header blocks (`ustar\0` version `00`), octal and GNU base-256 numeric fields, unsigned header checksums, 512-byte payload padding, and two 512-byte EOF zero blocks.
 - **Automatic Long Path & Link Handling**: Splits paths `> 100` bytes across `ustar` `prefix[155]` + `name[100]` when possible, and automatically falls back to GNU `././@LongLink` (`'L'` / `'K'`) extended headers for paths `> 255` bytes, unsplittable filenames, or long symlink targets.
 - **GNU, PAX & Legacy Decoder (`Decode`)**: Validates 512-byte header checksums (accepting both standard unsigned and legacy signed tar checksums), resolves `ustar` `prefix`, GNU `'L'`/`'K'` long name/link headers, and POSIX.1-2001 PAX `'x'`/`'g'` extended headers (`path`, `linkpath`, `size`, `uid`, `gid`, `mtime`, `uname`, `gname`), validates PAX record lengths and `size` overrides (rejecting malformed, negative, fractional, or overflowing sizes and unknown keys are ignored), stops cleanly on consecutive zero blocks, and rejects truncated payloads.
@@ -21,7 +23,7 @@ Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer,
 
 ```toml
 [dependencies]
-"lin-community/tar" = "0.1.9"
+"lin-community/tar" = "0.2.0"
 ```
 
 ```bash

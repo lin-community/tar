@@ -14,21 +14,23 @@
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
 ## Module `src`
-Structured error types and `*Checked` wrappers for `tar`.
-- `pub fun Decode(archiveBytes: List[U8]) -> Result[List[Entry],String]` — Decodes a tar archive byte stream into a list of `Entry` values (supporting POSIX `ustar` `prefix`, GNU `'L'`/`'K'` long names/links, PAX `'x'`/`'g'` extended headers, and both unsigned and legacy signed header checksums).
-- `pub fun Encode(entries: List[Entry]) -> Result[List[U8],String]` — Encodes `entries` into a POSIX.1-1988 `ustar` tar byte stream (with automatic `ustar` `prefix` splitting, GNU `././@LongLink` fallback for paths > 255 bytes or unsplittable long names/links, 512-byte block padding, and two 512-byte EOF zero blocks).
-- `pub enum TarErrorKind { Truncated InvalidHeader InvalidChecksum UnsafePath LimitExceeded Io }`
+Structured error types and `*Checked` compatibility aliases for `tar`.
+- `pub fun Decode(archiveBytes: List[U8]) -> Result[List[Entry],TarError]` — Decodes a tar archive byte stream into a list of `Entry` values (supporting POSIX `ustar` `prefix`, GNU `'L'`/`'K'` long names/links, PAX `'x'`/`'g'` extended headers, and both unsigned and legacy signed header checksums).
+- `pub fun Encode(entries: List[Entry]) -> Result[List[U8],TarError]` — Encodes `entries` into a POSIX.1-1988 `ustar` tar byte stream (with automatic `ustar` `prefix` splitting, GNU `././@LongLink` fallback for paths > 255 bytes or unsplittable long names/links, 512-byte block padding, and two 512-byte EOF zero blocks).
+- `pub enum TarErrorKind { InvalidInput Truncated InvalidHeader InvalidChecksum UnsafePath LimitExceeded Io }`
+- `pub fun TarErrorKind.Eq(self, other: TarErrorKind) -> Bool`
 - `pub fun TarErrorKind.ToString(self) -> String`
 - `pub struct TarError { pub kind: TarErrorKind pub message: String }`
 - `pub fun TarError.New(kind: TarErrorKind, message: String) -> TarError`
+- `pub fun TarError.Eq(self, other: TarError) -> Bool`
 - `pub fun TarError.ToString(self) -> String`
 - `pub fun EncodeChecked(entries: List[Entry]) -> Result[List[U8],TarError]` — Encodes `entries` into a POSIX ustar archive, returning a structured `TarError`.
 - `pub fun DecodeChecked(archiveBytes: List[U8]) -> Result[List[Entry],TarError]` — Decodes `archiveBytes` into entries, returning a structured `TarError`.
 - `pub fun ExtractToDirChecked(archiveBytes: List[U8], destDir: String) -> Result[I64,TarError]` — Safely extracts `archiveBytes` into `destDir`, returning a structured `TarError`.
 - `pub fun IsSafePath(entryPath: String) -> Bool` — Returns `true` if `entryPath` is a safe relative archive path (rejecting empty paths, NUL bytes, backslashes, leading `/`, Windows drive prefixes like `C:`, standalone `.`, and any `..` traversal segment).
-- `pub fun WriteArchive(tarPath: String, entries: List[Entry]) -> Result[Unit,String]` — Encodes `entries` as a POSIX `ustar` archive and writes it atomically to `tarPath`.
-- `pub fun ReadArchive(tarPath: String) -> Result[List[Entry],String]` — Reads the binary tar file at `tarPath` and decodes its entries.
-- `pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> Result[I64,String]` — Safely extracts `archiveBytes` into `destDir`, rejecting Tar-Slip (`..`, absolute, drive-prefixed) paths and any symlink escaping `destDir`. Returns the number of extracted entries.
+- `pub fun WriteArchive(tarPath: String, entries: List[Entry]) -> Result[Unit,TarError]` — Encodes `entries` as a POSIX `ustar` archive and writes it atomically to `tarPath`.
+- `pub fun ReadArchive(tarPath: String) -> Result[List[Entry],TarError]` — Reads the binary tar file at `tarPath` and decodes its entries.
+- `pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> Result[I64,TarError]` — Safely extracts `archiveBytes` into `destDir`, rejecting Tar-Slip (`..`, absolute, drive-prefixed) paths and any symlink escaping `destDir`. Returns the number of extracted entries.
 - `pub struct TarLimits { pub maxArchiveBytes: I64 pub maxEntries: I64 }`
 - `pub struct EntryHeader { pub path: String pub kind: EntryKind pub size: I64 pub mode: I64 pub uid: I64 pub gid: I64 pub mtime: I64 pub linkname: String }`
 - `pub struct TarReader[R] { /* private fields */ }` — Bounded streaming tar reader backed by `std.io.Reader`.

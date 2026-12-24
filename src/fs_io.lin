@@ -69,24 +69,26 @@ fun JoinDestPath(destDir: String, relPath: String) -> String {
 	destDir + "/" + relPath
 }
 
-fun ResolveSymlinkWithinRoot(baseDirSegs: List[String], target: String, knownSymlinks: Map[String, String], hops: I64) -> String ! String {
+fun ResolveSymlinkWithinRoot(baseDirSegs: List[String], target: String, knownSymlinks: Map[String, String], hops: I64) -> String ! TarError {
 	if hops > MAX_SYMLINK_HOPS {
-		return .Err("tar: symlink cycle or excessive indirection")
+		return .Err(TarError.New(.LimitExceeded, "tar: symlink cycle or excessive indirection"))
 	}
-	if target.Len() == 0 { return .Err("tar: empty symlink target") }
+	if target.Len() == 0 {
+		return .Err(TarError.New(.UnsafePath, "tar: empty symlink target"))
+	}
 	var i: I64 = 0
 	for i < target.Len() {
 		let b = target.ByteAt(i)
 		if b == 0 as U8 || b == b'\\' {
-			return .Err("tar: unsafe character in symlink target")
+			return .Err(TarError.New(.UnsafePath, "tar: unsafe character in symlink target"))
 		}
 		i += 1
 	}
 	if target.ByteAt(0) == b'/' {
-		return .Err("tar: absolute symlink target escapes destination directory")
+		return .Err(TarError.New(.UnsafePath, "tar: absolute symlink target escapes destination directory"))
 	}
 	if target.Len() >= 2 && target.ByteAt(1) == b':' {
-		return .Err("tar: drive-prefixed symlink target escapes destination directory")
+		return .Err(TarError.New(.UnsafePath, "tar: drive-prefixed symlink target escapes destination directory"))
 	}
 
 	let stack: List[String] = []
@@ -99,7 +101,7 @@ fun ResolveSymlinkWithinRoot(baseDirSegs: List[String], target: String, knownSym
 	for idx < rawSegs.Len() {
 		let seg = rawSegs[idx]
 		if idx == 0 && SegmentContainsColon(seg) {
-			return .Err("tar: colon-prefixed symlink target escapes destination directory")
+			return .Err(TarError.New(.UnsafePath, "tar: colon-prefixed symlink target escapes destination directory"))
 		}
 		if seg.Len() == 0 || seg == "." {
 			idx += 1
@@ -107,7 +109,7 @@ fun ResolveSymlinkWithinRoot(baseDirSegs: List[String], target: String, knownSym
 		}
 		if seg == ".." {
 			if stack.Len() == 0 {
-				return .Err("tar: relative symlink target escapes destination directory")
+				return .Err(TarError.New(.UnsafePath, "tar: relative symlink target escapes destination directory"))
 			}
 			_ = stack.Pop()
 			idx += 1
@@ -229,7 +231,7 @@ fun TempArchiveTag() -> String {
 
 // Builds a short, unguessable temporary path in the destination directory so the temp basename
 // does not overflow NAME_MAX when the archive basename is already near the limit.
-fun NewTempArchivePath(tarPath: String) -> String ! String {
+fun NewTempArchivePath(tarPath: String) -> String ! TarError {
 	let dir = DirOfPath(tarPath)
 	let base = if dir == "/" { "" } else { dir }
 	let tag = TempArchiveTag()
@@ -240,7 +242,7 @@ fun NewTempArchivePath(tarPath: String) -> String ! String {
 		if !fs.Exists(FsPath(candidate)) { return .Ok(candidate) }
 		attempt += 1
 	}
-	.Err("tar: unable to allocate temporary archive path for: " + tarPath)
+	.Err(TarError.New(.Io, "tar: unable to allocate temporary archive path for: " + tarPath))
 }
 
 /// Encodes `entries` as a POSIX `ustar` archive and writes it atomically to `tarPath`.
@@ -249,58 +251,58 @@ fun NewTempArchivePath(tarPath: String) -> String ! String {
 /// `tarPath` and then renamed into place, replacing any existing file at `tarPath`.
 /// On any failure the temporary file is removed and an existing destination is left
 /// untouched.
-pub fun WriteArchive(tarPath: String, entries: List[Entry]) -> Unit ! String {
+pub fun WriteArchive(tarPath: String, entries: List[Entry]) -> Unit ! TarError {
 	if tarPath.Len() == 0 || ContainsNul(tarPath) {
-		return .Err("tar: invalid archive file path")
+		return .Err(TarError.New(.InvalidInput, "tar: invalid archive file path"))
 	}
 	let bytes = try Encode(entries)
 	let tempPath = try NewTempArchivePath(tarPath)
 	if let .Err(e) = fs.WriteBytes(FsPath(tempPath), bytes.AsSlice()) {
 		_ = fs.Remove(FsPath(tempPath))
-		return .Err("tar: failed to write archive file: " + tarPath + ": " + e.ToString())
+		return .Err(TarError.New(.Io, "tar: failed to write archive file: " + tarPath + ": " + e.ToString()))
 	}
 	if let .Err(e) = fs.Rename(FsPath(tempPath), FsPath(tarPath)) {
 		_ = fs.Remove(FsPath(tempPath))
-		return .Err("tar: failed to replace archive file: " + tarPath + ": " + e.ToString())
+		return .Err(TarError.New(.Io, "tar: failed to replace archive file: " + tarPath + ": " + e.ToString()))
 	}
 	.Ok(.())
 }
 
 /// Reads the binary tar file at `tarPath` and decodes its entries.
-pub fun ReadArchive(tarPath: String) -> List[Entry] ! String {
+pub fun ReadArchive(tarPath: String) -> List[Entry] ! TarError {
 	if tarPath.Len() == 0 || ContainsNul(tarPath) {
-		return .Err("tar: invalid archive file path")
+		return .Err(TarError.New(.InvalidInput, "tar: invalid archive file path"))
 	}
 	if fs.IsDir(FsPath(tarPath)) {
-		return .Err("tar: archive path is a directory: " + tarPath)
+		return .Err(TarError.New(.Io, "tar: archive path is a directory: " + tarPath))
 	}
 	let raw = match fs.ReadBytes(FsPath(tarPath)) {
 		.Ok(b) => b
-		.Err(e) => return .Err("tar: " + e.ToString())
+		.Err(e) => return .Err(TarError.New(.Io, "tar: " + e.ToString()))
 	}
 	Decode(raw)
 }
 
-fun GuardExtractionDestination(destDir: String) -> Unit ! String {
+fun GuardExtractionDestination(destDir: String) -> Unit ! TarError {
 	match fs.Lstat(FsPath(destDir)) {
 		.Ok(m) => {
 			if m.isSymlink {
-				return .Err("tar: destination directory cannot be a symlink: " + destDir)
+				return .Err(TarError.New(.UnsafePath, "tar: destination directory cannot be a symlink: " + destDir))
 			}
 			if !m.isDir {
-				return .Err("tar: destination path exists and is not a directory: " + destDir)
+				return .Err(TarError.New(.Io, "tar: destination path exists and is not a directory: " + destDir))
 			}
 		}
 		.Err(e) => {
 			if e.kind != .NotFound {
-				return .Err("tar: failed to inspect destination directory: " + destDir + ": " + e.ToString())
+				return .Err(TarError.New(.Io, "tar: failed to inspect destination directory: " + destDir + ": " + e.ToString()))
 			}
 		}
 	}
 	.Ok(.())
 }
 
-fun GuardExtractionTarget(destDir: String, entryPath: String, isDirectory: Bool) -> Unit ! String {
+fun GuardExtractionTarget(destDir: String, entryPath: String, isDirectory: Bool) -> Unit ! TarError {
 	let segs = CleanSafeSegments(entryPath)
 	let acc: List[String] = []
 	var i: I64 = 0
@@ -311,23 +313,23 @@ fun GuardExtractionTarget(destDir: String, entryPath: String, isDirectory: Bool)
 		match fs.Lstat(FsPath(full)) {
 			.Ok(m) => {
 				if m.isSymlink {
-					return .Err("tar: refusing to traverse or overwrite existing symlink: " + rel)
+					return .Err(TarError.New(.UnsafePath, "tar: refusing to traverse or overwrite existing symlink: " + rel))
 				}
 				let isLast = i + 1 == segs.Len()
 				if isLast {
 					if isDirectory && !m.isDir {
-						return .Err("tar: existing non-directory blocks directory entry: " + rel)
+						return .Err(TarError.New(.Io, "tar: existing non-directory blocks directory entry: " + rel))
 					}
 					if !isDirectory && m.isDir {
-						return .Err("tar: existing directory blocks file entry: " + rel)
+						return .Err(TarError.New(.Io, "tar: existing directory blocks file entry: " + rel))
 					}
 				} else if !m.isDir {
-					return .Err("tar: existing non-directory component blocks extraction: " + rel)
+					return .Err(TarError.New(.Io, "tar: existing non-directory component blocks extraction: " + rel))
 				}
 			}
 			.Err(e) => {
 				if e.kind != .NotFound {
-					return .Err("tar: failed to inspect extraction target " + rel + ": " + e.ToString())
+					return .Err(TarError.New(.Io, "tar: failed to inspect extraction target " + rel + ": " + e.ToString()))
 				}
 			}
 		}
@@ -337,9 +339,9 @@ fun GuardExtractionTarget(destDir: String, entryPath: String, isDirectory: Bool)
 }
 
 /// Safely extracts `archiveBytes` into `destDir`, rejecting Tar-Slip (`..`, absolute, drive-prefixed) paths and any symlink escaping `destDir`. Returns the number of extracted entries.
-pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
+pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! TarError {
 	if destDir.Len() == 0 || ContainsNul(destDir) {
-		return .Err("tar: invalid destination directory")
+		return .Err(TarError.New(.InvalidInput, "tar: invalid destination directory"))
 	}
 	let entries = try Decode(archiveBytes)
 
@@ -352,7 +354,7 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 
 	for entry in entries {
 		if !IsSafePath(entry.path) {
-			return .Err("tar: unsafe entry path: " + entry.path)
+			return .Err(TarError.New(.UnsafePath, "tar: unsafe entry path: " + entry.path))
 		}
 		let segs = CleanSafeSegments(entry.path)
 		let relPath = JoinSegments(segs)
@@ -363,14 +365,14 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 			prefixAcc.Push(s)
 			let pref = JoinSegments(prefixAcc)
 			if knownSymlinks.Has(pref) {
-				return .Err("tar: entry path traverses or conflicts with symlink: " + entry.path)
+				return .Err(TarError.New(.UnsafePath, "tar: entry path traverses or conflicts with symlink: " + entry.path))
 			}
 		}
 
 		let parentSegs = ParentSegmentsOf(segs)
 		if entry.kind == .Symlink {
 			if seenNonSymlinks.Has(relPath) {
-				return .Err("tar: symlink conflicts with existing file or directory: " + entry.path)
+				return .Err(TarError.New(.UnsafePath, "tar: symlink conflicts with existing file or directory: " + entry.path))
 			}
 			_ = try ResolveSymlinkWithinRoot(parentSegs, entry.linkname, knownSymlinks, 0)
 			knownSymlinks.Set(relPath, entry.linkname)
@@ -400,7 +402,7 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 
 	try GuardExtractionDestination(destDir)
 	if let .Err(e) = fs.EnsureDir(FsPath(destDir)) {
-		return .Err("tar: failed to create destination directory: " + destDir + ": " + e.ToString())
+		return .Err(TarError.New(.Io, "tar: failed to create destination directory: " + destDir + ": " + e.ToString()))
 	}
 
 	var count: I64 = 0
@@ -415,19 +417,19 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 		if parentRel.Len() > 0 {
 			let fullParent = JoinDestPath(destDir, parentRel)
 			if let .Err(e) = fs.EnsureDir(FsPath(fullParent)) {
-				return .Err("tar: failed to create parent directory: " + fullParent + ": " + e.ToString())
+				return .Err(TarError.New(.Io, "tar: failed to create parent directory: " + fullParent + ": " + e.ToString()))
 			}
 		}
 
 		match entry.kind {
 			.Directory => {
 				if let .Err(e) = fs.EnsureDir(FsPath(fullPath)) {
-					return .Err("tar: failed to create directory: " + fullPath + ": " + e.ToString())
+					return .Err(TarError.New(.Io, "tar: failed to create directory: " + fullPath + ": " + e.ToString()))
 				}
 			}
 			.Regular => {
 				if let .Err(e) = fs.WriteBytes(FsPath(fullPath), entry.data.AsSlice()) {
-					return .Err("tar: failed to write regular file: " + fullPath + ": " + e.ToString())
+					return .Err(TarError.New(.Io, "tar: failed to write regular file: " + fullPath + ": " + e.ToString()))
 				}
 			}
 			.Symlink => {
@@ -435,7 +437,7 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! String {
 				let resolvedRel = try ResolveSymlinkWithinRoot(ParentSegmentsOf(segs), entry.linkname, knownSymlinks, 0)
 				if let .Some(targetBytes) = regularPayloads.Get(resolvedRel) {
 					if let .Err(e) = fs.WriteBytes(FsPath(fullPath), targetBytes.AsSlice()) {
-						return .Err("tar: failed to materialize symlink target: " + fullPath + ": " + e.ToString())
+						return .Err(TarError.New(.Io, "tar: failed to materialize symlink target: " + fullPath + ": " + e.ToString()))
 					}
 				}
 			}

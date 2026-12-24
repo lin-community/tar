@@ -222,8 +222,10 @@ fun WriteStringField(hdr: List[U8], offset: I64, maxLen: I64, s: String) {
 	}
 }
 
-fun WriteNumericField(hdr: List[U8], offset: I64, width: I64, value: I64) -> Unit ! String {
-	if value < 0 { return .Err("tar: negative numeric header value") }
+fun WriteNumericField(hdr: List[U8], offset: I64, width: I64, value: I64) -> Unit ! TarError {
+	if value < 0 {
+		return .Err(TarError.New(.InvalidInput, "tar: negative numeric header value"))
+	}
 	let octDigits = width - 1
 	let maxOctal = (1 << octDigits * 3) - 1
 	if value <= maxOctal {
@@ -246,7 +248,7 @@ fun WriteNumericField(hdr: List[U8], offset: I64, width: I64, value: I64) -> Uni
 		idx -= 1
 	}
 	if rem > 0x3f as U64 {
-		return .Err("tar: numeric field exceeds base-256 capacity")
+		return .Err(TarError.New(.LimitExceeded, "tar: numeric field exceeds base-256 capacity"))
 	}
 	hdr.Set(offset, (0x80 as U64 | rem) as U8)
 	.Ok(.())
@@ -295,29 +297,31 @@ fun SplitUstarPath(path: String) -> struct(Bool, String, String) {
 	.(false, "", "")
 }
 
-fun PaddedBlockSize(n: I64) -> I64 ! String {
-	if n < 0 { return .Err("tar: negative payload size") }
+fun PaddedBlockSize(n: I64) -> I64 ! TarError {
+	if n < 0 {
+		return .Err(TarError.New(.InvalidInput, "tar: negative payload size"))
+	}
 	if n > 0x7fffffffffffffff - (BLOCK_SIZE - 1) {
-		return .Err("tar: archive size overflow")
+		return .Err(TarError.New(.LimitExceeded, "tar: archive size overflow"))
 	}
 	.Ok((n + BLOCK_SIZE - 1) / BLOCK_SIZE * BLOCK_SIZE)
 }
 
-fun NulTerminatedLength(n: I64) -> I64 ! String {
+fun NulTerminatedLength(n: I64) -> I64 ! TarError {
 	if n < 0 || n >= 0x7fffffffffffffff {
-		return .Err("tar: archive size overflow")
+		return .Err(TarError.New(.LimitExceeded, "tar: archive size overflow"))
 	}
 	.Ok(n + 1)
 }
 
-fun CheckedAddSize(total: I64, add: I64) -> I64 ! String {
+fun CheckedAddSize(total: I64, add: I64) -> I64 ! TarError {
 	if add < 0 || total > 0x7fffffffffffffff - add {
-		return .Err("tar: archive size overflow")
+		return .Err(TarError.New(.LimitExceeded, "tar: archive size overflow"))
 	}
 	.Ok(total + add)
 }
 
-fun EstimateEncodedSize(entries: List[Entry]) -> I64 ! String {
+fun EstimateEncodedSize(entries: List[Entry]) -> I64 ! TarError {
 	var total: I64 = BLOCK_SIZE * EOF_ZERO_BLOCKS
 	for entry in entries {
 		if entry.kind == .Symlink && entry.linkname.Len() > HDR_LINKNAME_LEN {
@@ -354,7 +358,7 @@ fun AppendBytesAndPad512(out: List[U8], payload: List[U8]) {
 	AppendPayloadAndPad512(out, payload, zeroBlock)
 }
 
-fun WriteUstarHeaderInto(hdr: List[U8], name: String, prefix: String, mode: I64, uid: I64, gid: I64, size: I64, mtime: I64, typeFlag: U8, linkname: String, uname: String, gname: String) -> Unit ! String {
+fun WriteUstarHeaderInto(hdr: List[U8], name: String, prefix: String, mode: I64, uid: I64, gid: I64, size: I64, mtime: I64, typeFlag: U8, linkname: String, uname: String, gname: String) -> Unit ! TarError {
 	ResetZeroBlock(hdr)
 	WriteStringField(hdr, HDR_NAME_OFF, HDR_NAME_LEN, name)
 	try WriteNumericField(hdr, HDR_MODE_OFF, HDR_MODE_LEN, mode & 0o7777777)
@@ -381,7 +385,7 @@ fun AppendBlock(out: List[U8], blk: List[U8]) {
 	out.AppendSlice(blk[0..BLOCK_SIZE])
 }
 
-fun AppendGnuLongHeader(out: List[U8], hdrBuf: List[U8], zeroBlock: List[U8], typeFlag: U8, text: String) -> Unit ! String {
+fun AppendGnuLongHeader(out: List[U8], hdrBuf: List[U8], zeroBlock: List[U8], typeFlag: U8, text: String) -> Unit ! TarError {
 	let n = text.Len()
 	let payload = List[U8].WithCapacity(n + 1)
 	if n > 0 {

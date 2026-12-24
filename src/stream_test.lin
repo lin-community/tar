@@ -100,3 +100,60 @@ fun TestTarStreamRoundTripAndUnsafeRejection(t: ^testing.Test) {
 		_ => false
 	}, "expected EOF")
 }
+
+@Test
+fun TestStructuredTarErrorEqAndKinds(t: ^testing.Test) {
+	let e1 = TarError.New(.InvalidInput, "bad")
+	let e2 = TarError.New(.InvalidInput, "bad")
+	let e3 = TarError.New(.Io, "bad")
+	t.Assert(e1 == e2, "identical TarError values should be equal")
+	t.Assert(e1 != e3, "different TarErrorKind values should differ")
+	t.Equal(e1.kind, TarErrorKind.InvalidInput)
+	t.Equal(e1.ToString(), "invalid_input: bad")
+	t.Equal(TarErrorKind.Truncated.ToString(), "truncated")
+	t.Equal(TarErrorKind.InvalidHeader.ToString(), "invalid_header")
+	t.Equal(TarErrorKind.InvalidChecksum.ToString(), "invalid_checksum")
+	t.Equal(TarErrorKind.UnsafePath.ToString(), "unsafe_path")
+	t.Equal(TarErrorKind.LimitExceeded.ToString(), "limit_exceeded")
+	t.Equal(TarErrorKind.Io.ToString(), "io")
+
+	match Encode([Entry.File("", "x")]) {
+		.Ok(_) => t.Fail("expected InvalidInput on empty path")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.InvalidInput)
+	}
+	match Decode([1 as U8, 2 as U8, 3 as U8]) {
+		.Ok(_) => t.Fail("expected Truncated on short archive")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.Truncated)
+	}
+	let valid = match EncodeChecked([Entry.File("a.txt", "ok")]) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("EncodeChecked failed: " + e.ToString())
+			return
+		}
+	}
+	valid.Set(0, b'Z')
+	match DecodeChecked(valid) {
+		.Ok(_) => t.Fail("expected InvalidChecksum on mutated header")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.InvalidChecksum)
+	}
+	match WriteArchive("", [Entry.File("a.txt", "ok")]) {
+		.Ok(_) => t.Fail("expected InvalidInput on empty archive path")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.InvalidInput)
+	}
+	match ReadArchive("") {
+		.Ok(_) => t.Fail("expected InvalidInput on empty archive path")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.InvalidInput)
+	}
+	let evil = match Encode([Entry.File("../escape.txt", "no")]) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Encode evil fixture failed: " + e.ToString())
+			return
+		}
+	}
+	match ExtractToDirChecked(evil, t.TempDir() + "/should_not_exist") {
+		.Ok(_) => t.Fail("expected UnsafePath on traversal archive")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.UnsafePath)
+	}
+}

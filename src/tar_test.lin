@@ -29,7 +29,7 @@ fun MustEncode(t: ^testing.Test, entries: List[Entry]) -> List[U8] {
 	match Encode(entries) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail("Encode failed: " + e)
+			t.Fail("Encode failed: " + e.ToString())
 			let empty: List[U8] = []
 			empty
 		}
@@ -40,7 +40,7 @@ fun MustDecode(t: ^testing.Test, raw: List[U8]) -> List[Entry] {
 	match Decode(raw) {
 		.Ok(es) => es
 		.Err(e) => {
-			t.Fail("Decode failed: " + e)
+			t.Fail("Decode failed: " + e.ToString())
 			let empty: List[Entry] = []
 			empty
 		}
@@ -535,14 +535,14 @@ fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 
 	match WriteArchive(archivePath, entries) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("WriteArchive failed: " + e)
+		.Err(e) => t.Fail("WriteArchive failed: " + e.ToString())
 	}
 	t.Assert(fs.Exists(archivePath), "archive file must exist on disk")
 
 	let loaded = match ReadArchive(archivePath) {
 		.Ok(es) => es
 		.Err(e) => {
-			t.Fail("ReadArchive failed: " + e)
+			t.Fail("ReadArchive failed: " + e.ToString())
 			let empty: List[Entry] = []
 			empty
 		}
@@ -565,7 +565,7 @@ fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 	let count = match ExtractToDir(rawArchive, extractDir) {
 		.Ok(n) => n
 		.Err(e) => {
-			t.Fail("ExtractToDir failed: " + e)
+			t.Fail("ExtractToDir failed: " + e.ToString())
 			0
 		}
 	}
@@ -1062,7 +1062,10 @@ fun TestMalformedPaxSizeAndRecordLengths(t: ^testing.Test) {
 	}
 	match Decode(maxS) {
 		.Ok(_) => t.Fail("expected truncated payload error for I64 max PAX size")
-		.Err(e) => t.Assert(e.Contains("truncated"), "expected truncated payload error, got: " + e)
+		.Err(e) => {
+			t.Equal(e.kind, TarErrorKind.Truncated)
+			t.Assert(e.message.Contains("truncated"), "expected truncated payload error, got: " + e.ToString())
+		}
 	}
 
 	// Wildly oversized record length digits must be rejected without integer overflow
@@ -1132,7 +1135,7 @@ fun TestWriteArchiveLongBasenameTempPath(t: ^testing.Test) {
 	match WriteArchive(archivePath, entries) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("WriteArchive with near-NAME_MAX basename failed: " + e)
+			t.Fail("WriteArchive with near-NAME_MAX basename failed: " + e.ToString())
 			return
 		}
 	}
@@ -1142,7 +1145,7 @@ fun TestWriteArchiveLongBasenameTempPath(t: ^testing.Test) {
 			t.Equal(es[0].path, "long.txt")
 			t.Equal(es[0].Text(), "long-name")
 		}
-		.Err(e) => t.Fail("ReadArchive with long basename failed: " + e)
+		.Err(e) => t.Fail("ReadArchive with long basename failed: " + e.ToString())
 	}
 	t.Equal(CountTempFilesIn(t, baseDir), 0)
 }
@@ -1155,7 +1158,7 @@ fun TestWriteArchiveAtomicReplaceAndCleanup(t: ^testing.Test) {
 	let firstEntries: List[Entry] = [Entry.File("v1.txt", "version-one")]
 	match WriteArchive(archivePath, firstEntries) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("initial WriteArchive failed: " + e)
+		.Err(e) => t.Fail("initial WriteArchive failed: " + e.ToString())
 	}
 	t.Assert(fs.Exists(archivePath), "archive must exist after first write")
 	t.Equal(CountTempFilesIn(t, baseDir), 0)
@@ -1164,12 +1167,12 @@ fun TestWriteArchiveAtomicReplaceAndCleanup(t: ^testing.Test) {
 	let secondEntries: List[Entry] = [Entry.File("v2.txt", "version-two")]
 	match WriteArchive(archivePath, secondEntries) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("replacement WriteArchive failed: " + e)
+		.Err(e) => t.Fail("replacement WriteArchive failed: " + e.ToString())
 	}
 	let replaced = match ReadArchive(archivePath) {
 		.Ok(es) => es
 		.Err(e) => {
-			t.Fail("ReadArchive after replacement failed: " + e)
+			t.Fail("ReadArchive after replacement failed: " + e.ToString())
 			let empty: List[Entry] = []
 			empty
 		}
@@ -1187,7 +1190,7 @@ fun TestWriteArchiveAtomicReplaceAndCleanup(t: ^testing.Test) {
 	let afterInvalid = match ReadArchive(archivePath) {
 		.Ok(es) => es
 		.Err(e) => {
-			t.Fail("ReadArchive after failed write failed: " + e)
+			t.Fail("ReadArchive after failed write failed: " + e.ToString())
 			let empty: List[Entry] = []
 			empty
 		}
@@ -1271,7 +1274,7 @@ fun TestAdversarialHardlinkAndOversizedEntryRejection(t: ^testing.Test) {
 	match WriteNumericField(bigHdr, 124, 12, giantSize) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("failed to encode oversized size field: " + e)
+			t.Fail("failed to encode oversized size field: " + e.ToString())
 			return
 		}
 	}

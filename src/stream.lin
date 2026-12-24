@@ -62,7 +62,7 @@ def[R] TarReader[R] where R: io.Reader {
 			}
 			raw.AppendSlice(chunk.AsSlice()[0..n])
 		}
-		let decoded = try DecodeChecked(raw)
+		let decoded = try Decode(raw)
 		if decoded.Len() > self.limits.maxEntries {
 			return .Err(TarError.New(.LimitExceeded, "tar stream exceeds maxEntries"))
 		}
@@ -188,7 +188,7 @@ def[W] TarWriter[W] where W: io.Writer {
 	/// Finalizes the archive, writes it to `inner`, and returns the underlying writer.
 	pub fun Finish(var self) -> W ! TarError {
 		self.FlushActive()
-		let encoded = try EncodeChecked(self.entries)
+		let encoded = try Encode(self.entries)
 		let sl = encoded.AsSlice()
 		var off: I64 = 0
 		for off < sl.Len() {
