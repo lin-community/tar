@@ -1,15 +1,11 @@
-import std.fs
-import std.os
-import std.rand
-import std.strings
-import std.time
-
 /// Decodes a tar archive byte stream into a list of `Entry` values (supporting POSIX `ustar` `prefix`, GNU `'L'`/`'K'` long names/links, PAX `'x'`/`'g'` extended headers, and both unsigned and legacy signed header checksums).
 pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! TarError {
 	let entries: List[Entry] = []
-	if archiveBytes.Len() == 0 { return .Ok(entries) }
+	if archiveBytes.Len() == 0 {
+		return .Ok(entries)
+	}
 
-	var globalPax: Map[String, String] = [:]
+	let globalPax: Map[String, String] = [:]
 	var nextPax: Map[String, String] = [:]
 	var hasNextPax = false
 	var nextGnuPath: ?String = .None
@@ -26,10 +22,14 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! TarError {
 				return .Err(TarError.New(.Truncated, "tar: unexpected EOF zero block after extended header"))
 			}
 			if off + BLOCK_SIZE * 2 <= archiveBytes.Len() {
-				if IsZeroBlock(archiveBytes, off + BLOCK_SIZE) { return .Ok(entries) }
+				if IsZeroBlock(archiveBytes, off + BLOCK_SIZE) {
+					return .Ok(entries)
+				}
 				return .Err(TarError.New(.InvalidHeader, "tar: invalid lone zero block before non-zero data"))
 			}
-			if off + BLOCK_SIZE == archiveBytes.Len() { return .Ok(entries) }
+			if off + BLOCK_SIZE == archiveBytes.Len() {
+				return .Ok(entries)
+			}
 			return .Err(TarError.New(.Truncated, "tar: truncated trailing zero block"))
 		}
 
@@ -54,7 +54,8 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! TarError {
 		var uname = hdrUname
 		var gname = hdrGname
 
-		let isMetaHeader = typeFlag == b'L' || typeFlag == b'K' || typeFlag == b'x' || typeFlag == b'X' || typeFlag == b'g'
+		let isMetaHeader = typeFlag == b'L' || typeFlag == b'K' || typeFlag == b'x' || typeFlag == b'X' ||
+			typeFlag == b'g'
 		if !isMetaHeader {
 			if let .Some(gSizeStr) = globalPax.Get("size") {
 				if gSizeStr.Len() > 0 {
@@ -136,7 +137,11 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! TarError {
 		if IsPosixUstarMagic(archiveBytes, dataStart - BLOCK_SIZE) {
 			let prefix = ReadCStringField(archiveBytes, dataStart - BLOCK_SIZE, HDR_PREFIX_OFF, HDR_PREFIX_LEN)
 			if prefix.Len() > 0 {
-				ustarPath = if rawName.Len() > 0 { prefix + "/" + rawName } else { prefix }
+				ustarPath = if rawName.Len() > 0 {
+					prefix + "/" + rawName
+				} else {
+					prefix
+				}
 			}
 		}
 		var resolvedPath = ustarPath
@@ -245,7 +250,11 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! TarError {
 			return .Err(TarError.New(.InvalidHeader, "tar: unsupported entry typeflag: ${typeFlag as I64}"))
 		}
 
-		let entryData: List[U8] = if kind == .Regular && size > 0 { CopyBytesRange(archiveBytes, dataStart, dataStart + size) } else { [] }
+		let entryData: List[U8] = if kind == .Regular && size > 0 {
+			CopyBytesRange(archiveBytes, dataStart, dataStart + size)
+		} else {
+			[]
+		}
 		entries.Push(Entry{
 			path: resolvedPath
 			kind: kind
@@ -283,7 +292,9 @@ fun SplitSlashSegments(p: String) -> List[String] {
 fun SegmentContainsColon(seg: String) -> Bool {
 	var i: I64 = 0
 	for i < seg.Len() {
-		if seg.ByteAt(i) == b':' { return true }
+		if seg.ByteAt(i) == b':' {
+			return true
+		}
 		i += 1
 	}
 	false

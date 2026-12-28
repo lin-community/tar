@@ -44,7 +44,9 @@ def[R] TarReader[R] where R: io.Reader {
 	}
 
 	fun EnsureLoaded(var self) -> Unit ! TarError {
-		if self.loaded { return .Ok(.()) }
+		if self.loaded {
+			return .Ok(.())
+		}
 		let raw: List[U8] = []
 		let chunk = List[U8].WithCapacity(16384)
 		for true {
@@ -52,11 +54,15 @@ def[R] TarReader[R] where R: io.Reader {
 			let n = match self.inner.Read(chunk, 16384) {
 				.Ok(v) => v
 				.Err(e) => {
-					if e.kind == .Interrupted { continue }
+					if e.kind == .Interrupted {
+						continue
+					}
 					return .Err(TarError.New(.Io, "tar stream read failed: " + e.ToString()))
 				}
 			}
-			if n == 0 { break }
+			if n == 0 {
+				break
+			}
 			if raw.Len() + n > self.limits.maxArchiveBytes {
 				return .Err(TarError.New(.LimitExceeded, "tar stream exceeds maxArchiveBytes"))
 			}
@@ -80,7 +86,9 @@ def[R] TarReader[R] where R: io.Reader {
 	pub fun Next(var self) -> ?EntryHeader ! TarError {
 		try self.EnsureLoaded()
 		let nextIdx = self.index + 1
-		if nextIdx >= self.entries.Len() { return .Ok(.None) }
+		if nextIdx >= self.entries.Len() {
+			return .Ok(.None)
+		}
 		self.index = nextIdx
 		self.dataPos = 0
 		let e = self.entries[nextIdx]
@@ -99,12 +107,16 @@ def[R] TarReader[R] where R: io.Reader {
 
 	/// Reads up to `max` bytes from the current entry's payload (`max == 0` returns `.Ok(0)`).
 	pub fun ReadData(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
-		if max <= 0 { return .Ok(0) }
+		if max <= 0 {
+			return .Ok(0)
+		}
 		if !self.loaded || self.index < 0 || self.index >= self.entries.Len() {
 			return .Ok(0)
 		}
 		let rem = self.activeSize - self.dataPos
-		if rem <= 0 { return .Ok(0) }
+		if rem <= 0 {
+			return .Ok(0)
+		}
 		let take = if max < rem { max } else { rem }
 		let e = self.entries[self.index]
 		buf.AppendSlice(e.data.AsSlice()[self.dataPos..self.dataPos + take])
@@ -144,7 +156,9 @@ def[W] TarWriter[W] where W: io.Writer {
 	}
 
 	fun FlushActive(var self) {
-		if !self.hasActive { return }
+		if !self.hasActive {
+			return
+		}
 		let h = self.activeHeader
 		let e = Entry{
 			path: h.path
@@ -177,7 +191,9 @@ def[W] TarWriter[W] where W: io.Writer {
 
 	/// Appends payload bytes to the active entry.
 	pub fun WriteData(var self, data: Slice[U8]) -> I64 ! io.IoError {
-		if data.Len() == 0 { return .Ok(0) }
+		if data.Len() == 0 {
+			return .Ok(0)
+		}
 		if !self.hasActive {
 			return .Err(io.IoError.New(.InvalidInput, "tar writer: WriteData called before WriteHeader"))
 		}
@@ -195,11 +211,15 @@ def[W] TarWriter[W] where W: io.Writer {
 			let n = match self.inner.Write(sl[off..sl.Len()]) {
 				.Ok(v) => v
 				.Err(e) => {
-					if e.kind == .Interrupted { continue }
+					if e.kind == .Interrupted {
+						continue
+					}
 					return .Err(TarError.New(.Io, "tar writer flush failed: " + e.ToString()))
 				}
 			}
-			if n <= 0 { return .Err(TarError.New(.Io, "tar writer short write")) }
+			if n <= 0 {
+				return .Err(TarError.New(.Io, "tar writer short write"))
+			}
 			off += n
 		}
 		.Ok(self.inner)

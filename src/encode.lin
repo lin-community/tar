@@ -1,9 +1,3 @@
-import std.fs
-import std.os
-import std.rand
-import std.strings
-import std.time
-
 /// Encodes `entries` into a POSIX.1-1988 `ustar` tar byte stream (with automatic `ustar` `prefix` splitting, GNU `././@LongLink` fallback for paths > 255 bytes or unsplittable long names/links, 512-byte block padding, and two 512-byte EOF zero blocks).
 pub fun Encode(entries: List[Entry]) -> List[U8] ! TarError {
 	let totalSize = try EstimateEncodedSize(entries)
@@ -39,12 +33,33 @@ pub fun Encode(entries: List[Entry]) -> List[U8] ! TarError {
 		var hdrPrefix = split.1
 		if !split.0 {
 			try AppendGnuLongHeader(out, hdrBuf, zeroBlock, b'L', entry.path)
-			hdrName = if entry.path.Len() > HDR_NAME_LEN { entry.path[0..HDR_NAME_LEN] } else { entry.path }
+			hdrName = if entry.path.Len() > HDR_NAME_LEN {
+				entry.path[0..HDR_NAME_LEN]
+			} else {
+				entry.path
+			}
 			hdrPrefix = ""
 		}
 
-		let payloadSize = if entry.kind == .Regular { entry.data.Len() } else { 0 }
-		try WriteUstarHeaderInto(hdrBuf, hdrName, hdrPrefix, entry.mode, entry.uid, entry.gid, payloadSize, entry.mtime, entry.kind.TypeFlag(), entry.linkname, entry.uname, entry.gname)
+		let payloadSize = if entry.kind == .Regular {
+			entry.data.Len()
+		} else {
+			0
+		}
+		try WriteUstarHeaderInto(
+			hdrBuf,
+			hdrName,
+			hdrPrefix,
+			entry.mode,
+			entry.uid,
+			entry.gid,
+			payloadSize,
+			entry.mtime,
+			entry.kind.TypeFlag(),
+			entry.linkname,
+			entry.uname,
+			entry.gname,
+		)
 		AppendBlock(out, hdrBuf)
 		if payloadSize > 0 {
 			AppendPayloadAndPad512(out, entry.data, zeroBlock)
@@ -60,19 +75,27 @@ pub fun Encode(entries: List[Entry]) -> List[U8] ! TarError {
 fun IsZeroBlock(buf: List[U8], baseOff: I64) -> Bool {
 	var i: I64 = 0
 	for i < BLOCK_SIZE {
-		if buf[baseOff + i] != 0 as U8 { return false }
+		if buf[baseOff + i] != 0 as U8 {
+			return false
+		}
 		i += 1
 	}
 	true
 }
 
 fun ReadCStringField(buf: List[U8], baseOff: I64, offset: I64, maxLen: I64) -> String {
-	if maxLen <= 0 { return "" }
+	if maxLen <= 0 {
+		return ""
+	}
 	let start = baseOff + offset
-	if buf[start] == 0 as U8 { return "" }
+	if buf[start] == 0 as U8 {
+		return ""
+	}
 	var n: I64 = 1
 	for n < maxLen {
-		if buf[start + n] == 0 as U8 { break }
+		if buf[start + n] == 0 as U8 {
+			break
+		}
 		n += 1
 	}
 	String.FromBytes(buf[start..start + n])
@@ -80,17 +103,17 @@ fun ReadCStringField(buf: List[U8], baseOff: I64, offset: I64, maxLen: I64) -> S
 
 fun ParseNumericField(buf: List[U8], baseOff: I64, offset: I64, width: I64, requireDigit: Bool) -> I64 ! TarError {
 	let b0 = buf[baseOff + offset]
-	if b0 & 0x80 as U8 != 0 as U8 {
-		if b0 & 0x40 as U8 != 0 as U8 {
+	if (b0 & (0x80 as U8)) != 0 as U8 {
+		if (b0 & (0x40 as U8)) != 0 as U8 {
 			return .Err(TarError.New(.InvalidHeader, "tar: negative base-256 header field"))
 		}
-		var acc: U64 = (b0 & 0x7f as U8) as U64
+		var acc: U64 = (b0 & (0x7f as U8)) as U64
 		var i: I64 = 1
 		for i < width {
-			if acc >> 55 as U64 != 0 as U64 {
+			if (acc >> (55 as U64)) != 0 as U64 {
 				return .Err(TarError.New(.InvalidHeader, "tar: base-256 header field overflow"))
 			}
-			acc = acc << 8 as U64 | buf[baseOff + offset + i] as U64
+			acc = (acc << (8 as U64)) | (buf[baseOff + offset + i] as U64)
 			i += 1
 		}
 		return .Ok(acc as I64)
@@ -133,7 +156,7 @@ fun ParseNumericField(buf: List[U8], baseOff: I64, offset: I64, width: I64, requ
 		if acc > MAX_OCTAL_ACC {
 			return .Err(TarError.New(.InvalidHeader, "tar: octal header field overflow"))
 		}
-		acc = acc << 3 | (b - b'0') as I64
+		acc = (acc << 3) | ((b - b'0') as I64)
 		i += 1
 	}
 	.Ok(acc)
@@ -157,7 +180,7 @@ fun VerifyHeaderChecksum(buf: List[U8], baseOff: I64) -> Unit ! TarError {
 		i += 1
 	}
 	let signedMasked = signedSum & 0o777777
-	let ok = expected == unsignedSum || expected == signedSum || signedSum < 0 && expected == signedMasked
+	let ok = expected == unsignedSum || expected == signedSum || (signedSum < 0 && expected == signedMasked)
 	if !ok {
 		return .Err(TarError.New(.InvalidChecksum, "tar: header checksum mismatch"))
 	}
@@ -165,7 +188,9 @@ fun VerifyHeaderChecksum(buf: List[U8], baseOff: I64) -> Unit ! TarError {
 }
 
 fun IsPosixUstarMagic(buf: List[U8], baseOff: I64) -> Bool {
-	buf[baseOff + HDR_MAGIC_OFF] == b'u' && buf[baseOff + HDR_MAGIC_OFF + 1] == b's' && buf[baseOff + HDR_MAGIC_OFF + 2] == b't' && buf[baseOff + HDR_MAGIC_OFF + 3] == b'a' && buf[baseOff + HDR_MAGIC_OFF + 4] == b'r' && buf[baseOff + HDR_MAGIC_OFF + 5] == 0 as U8
+	buf[baseOff + HDR_MAGIC_OFF] == b'u' && buf[baseOff + HDR_MAGIC_OFF + 1] == b's' &&
+		buf[baseOff + HDR_MAGIC_OFF + 2] == b't' && buf[baseOff + HDR_MAGIC_OFF + 3] == b'a' &&
+		buf[baseOff + HDR_MAGIC_OFF + 4] == b'r' && buf[baseOff + HDR_MAGIC_OFF + 5] == 0 as U8
 }
 
 fun TrimTrailingNulsRangeToString(bytes: List[U8], start: I64, len: I64) -> String {
@@ -173,7 +198,9 @@ fun TrimTrailingNulsRangeToString(bytes: List[U8], start: I64, len: I64) -> Stri
 	for end > start && bytes[end - 1] == 0 as U8 {
 		end -= 1
 	}
-	if end <= start { return "" }
+	if end <= start {
+		return ""
+	}
 	String.FromBytes(bytes[start..end])
 }
 
@@ -237,14 +264,18 @@ fun ParsePaxRecords(data: List[U8], baseOff: I64, len: I64) -> Map[String, Strin
 }
 
 fun ParsePaxUnsignedInt(raw: String) -> ?I64 {
-	if raw.Len() == 0 { return .None }
+	if raw.Len() == 0 {
+		return .None
+	}
 	var acc: I64 = 0
 	var i: I64 = 0
 	for i < raw.Len() {
 		let b = raw.ByteAt(i)
-		if b < b'0' || b > b'9' { return .None }
+		if b < b'0' || b > b'9' {
+			return .None
+		}
 		let d = (b - b'0') as I64
-		if acc > 922337203685477580 || acc == 922337203685477580 && d > 7 {
+		if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
 			return .None
 		}
 		acc = acc * 10 + d
@@ -254,7 +285,9 @@ fun ParsePaxUnsignedInt(raw: String) -> ?I64 {
 }
 
 fun ParsePaxInt(raw: String) -> ?I64 {
-	if raw.Len() == 0 { return .None }
+	if raw.Len() == 0 {
+		return .None
+	}
 	var i: I64 = 0
 	var negative = false
 	let first = raw.ByteAt(0)
@@ -268,33 +301,45 @@ fun ParsePaxInt(raw: String) -> ?I64 {
 	var acc: I64 = 0
 	for i < raw.Len() && raw.ByteAt(i) != b'.' {
 		let b = raw.ByteAt(i)
-		if b < b'0' || b > b'9' { return .None }
+		if b < b'0' || b > b'9' {
+			return .None
+		}
 		let d = (b - b'0') as I64
-		if acc > 922337203685477580 || acc == 922337203685477580 && d > 7 {
+		if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
 			return .None
 		}
 		acc = acc * 10 + d
 		i += 1
 	}
-	if i == digitStart { return .None }
+	if i == digitStart {
+		return .None
+	}
 	if i < raw.Len() && raw.ByteAt(i) == b'.' {
 		i += 1
 		let fracStart = i
 		for i < raw.Len() {
 			let b = raw.ByteAt(i)
-			if b < b'0' || b > b'9' { return .None }
+			if b < b'0' || b > b'9' {
+				return .None
+			}
 			i += 1
 		}
-		if i == fracStart { return .None }
+		if i == fracStart {
+			return .None
+		}
 	}
 	if negative {
-		if acc > 0 { return .Some(-acc) }
+		if acc > 0 {
+			return .Some(-acc)
+		}
 	}
 	.Some(acc)
 }
 
 fun ValidatePaxSizeValue(raw: String) -> Unit ! TarError {
-	if raw.Len() == 0 { return .Ok(.()) }
+	if raw.Len() == 0 {
+		return .Ok(.())
+	}
 	if let .None = ParsePaxUnsignedInt(raw) {
 		return .Err(TarError.New(.InvalidHeader, "tar: invalid PAX size value: " + raw))
 	}

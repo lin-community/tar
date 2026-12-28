@@ -1,11 +1,5 @@
 //! Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer, and safe filesystem extractor.
 
-import std.fs
-import std.os
-import std.rand
-import std.strings
-import std.time
-
 // POSIX.1-1988 ustar 512-byte header layout constants (IEEE Std 1003.1-1988).
 const BLOCK_SIZE: I64 = 512
 const EOF_ZERO_BLOCKS: I64 = 2
@@ -56,7 +50,9 @@ pub fun StringToBytes(s: String) -> List[U8] {
 
 /// Builds a `String` from raw `bytes` via the native `String.FromBytes` intrinsic.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	if bytes.Len() == 0 { return "" }
+	if bytes.Len() == 0 {
+		return ""
+	}
 	String.FromBytes(bytes.AsSlice())
 }
 
@@ -68,7 +64,9 @@ pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
 fun ContainsNul(s: String) -> Bool {
 	var i: I64 = 0
 	for i < s.Len() {
-		if s.ByteAt(i) == 0 as U8 { return true }
+		if s.ByteAt(i) == 0 as U8 {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -187,8 +185,14 @@ fun CloneBytes(data: List[U8]) -> List[U8] {
 }
 
 fun CopyBytesRange(data: List[U8], start: I64, endExclusive: I64) -> List[U8] {
-	if start < 0 || endExclusive <= start || start >= data.Len() { return [] }
-	let end = if endExclusive > data.Len() { data.Len() } else { endExclusive }
+	if start < 0 || endExclusive <= start || start >= data.Len() {
+		return []
+	}
+	let end = if endExclusive > data.Len() {
+		data.Len()
+	} else {
+		endExclusive
+	}
 	let n = end - start
 	let out = List[U8].WithCapacity(n)
 	out.AppendSlice(data[start..end])
@@ -227,7 +231,7 @@ fun WriteNumericField(hdr: List[U8], offset: I64, width: I64, value: I64) -> Uni
 		return .Err(TarError.New(.InvalidInput, "tar: negative numeric header value"))
 	}
 	let octDigits = width - 1
-	let maxOctal = (1 << octDigits * 3) - 1
+	let maxOctal = (1 << (octDigits * 3)) - 1
 	if value <= maxOctal {
 		var rem = value
 		var idx = octDigits - 1
@@ -243,14 +247,14 @@ fun WriteNumericField(hdr: List[U8], offset: I64, width: I64, value: I64) -> Uni
 	var rem = value as U64
 	var idx = width - 1
 	for idx >= 1 {
-		hdr.Set(offset + idx, (rem & 0xff as U64) as U8)
-		rem = rem >> 8 as U64
+		hdr.Set(offset + idx, (rem & (0xff as U64)) as U8)
+		rem = rem >> (8 as U64)
 		idx -= 1
 	}
 	if rem > 0x3f as U64 {
 		return .Err(TarError.New(.LimitExceeded, "tar: numeric field exceeds base-256 capacity"))
 	}
-	hdr.Set(offset, (0x80 as U64 | rem) as U8)
+	hdr.Set(offset, ((0x80 as U64) | rem) as U8)
 	.Ok(.())
 }
 
@@ -278,8 +282,12 @@ fun FinalizeHeaderChecksum(hdr: List[U8]) {
 }
 
 fun SplitUstarPath(path: String) -> struct(Bool, String, String) {
-	if path.Len() <= HDR_NAME_LEN { return .(true, "", path) }
-	if path.Len() > USTAR_MAX_PATH { return .(false, "", "") }
+	if path.Len() <= HDR_NAME_LEN {
+		return .(true, "", path)
+	}
+	if path.Len() > USTAR_MAX_PATH {
+		return .(false, "", "")
+	}
 	var maxSlash = path.Len() - 2
 	if maxSlash > HDR_PREFIX_LEN {
 		maxSlash = HDR_PREFIX_LEN
@@ -358,7 +366,20 @@ fun AppendBytesAndPad512(out: List[U8], payload: List[U8]) {
 	AppendPayloadAndPad512(out, payload, zeroBlock)
 }
 
-fun WriteUstarHeaderInto(hdr: List[U8], name: String, prefix: String, mode: I64, uid: I64, gid: I64, size: I64, mtime: I64, typeFlag: U8, linkname: String, uname: String, gname: String) -> Unit ! TarError {
+fun WriteUstarHeaderInto(
+	hdr: List[U8],
+	name: String,
+	prefix: String,
+	mode: I64,
+	uid: I64,
+	gid: I64,
+	size: I64,
+	mtime: I64,
+	typeFlag: U8,
+	linkname: String,
+	uname: String,
+	gname: String,
+) -> Unit ! TarError {
 	ResetZeroBlock(hdr)
 	WriteStringField(hdr, HDR_NAME_OFF, HDR_NAME_LEN, name)
 	try WriteNumericField(hdr, HDR_MODE_OFF, HDR_MODE_LEN, mode & 0o7777777)
@@ -385,7 +406,13 @@ fun AppendBlock(out: List[U8], blk: List[U8]) {
 	out.AppendSlice(blk[0..BLOCK_SIZE])
 }
 
-fun AppendGnuLongHeader(out: List[U8], hdrBuf: List[U8], zeroBlock: List[U8], typeFlag: U8, text: String) -> Unit ! TarError {
+fun AppendGnuLongHeader(
+	out: List[U8],
+	hdrBuf: List[U8],
+	zeroBlock: List[U8],
+	typeFlag: U8,
+	text: String,
+) -> Unit ! TarError {
 	let n = text.Len()
 	let payload = List[U8].WithCapacity(n + 1)
 	if n > 0 {

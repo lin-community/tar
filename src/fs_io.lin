@@ -6,24 +6,38 @@ import std.time
 
 /// Returns `true` if `entryPath` is a safe relative archive path (rejecting empty paths, NUL bytes, backslashes, leading `/`, Windows drive prefixes like `C:`, standalone `.`, and any `..` traversal segment).
 pub fun IsSafePath(entryPath: String) -> Bool {
-	if entryPath.Len() == 0 { return false }
+	if entryPath.Len() == 0 {
+		return false
+	}
 	var i: I64 = 0
 	for i < entryPath.Len() {
 		let b = entryPath.ByteAt(i)
-		if b == 0 as U8 || b == b'\\' { return false }
+		if b == 0 as U8 || b == b'\\' {
+			return false
+		}
 		i += 1
 	}
-	if entryPath.ByteAt(0) == b'/' { return false }
-	if entryPath.Len() >= 2 && entryPath.ByteAt(1) == b':' { return false }
+	if entryPath.ByteAt(0) == b'/' {
+		return false
+	}
+	if entryPath.Len() >= 2 && entryPath.ByteAt(1) == b':' {
+		return false
+	}
 
 	let rawSegs = SplitSlashSegments(entryPath)
 	var realCount: I64 = 0
 	var checkedFirst = false
 	for seg in rawSegs {
-		if seg == ".." { return false }
-		if seg.Len() == 0 || seg == "." { continue }
+		if seg == ".." {
+			return false
+		}
+		if seg.Len() == 0 || seg == "." {
+			continue
+		}
 		if !checkedFirst {
-			if SegmentContainsColon(seg) { return false }
+			if SegmentContainsColon(seg) {
+				return false
+			}
 			checkedFirst = true
 		}
 		realCount += 1
@@ -34,14 +48,18 @@ pub fun IsSafePath(entryPath: String) -> Bool {
 fun CleanSafeSegments(entryPath: String) -> List[String] {
 	let clean: List[String] = []
 	for seg in SplitSlashSegments(entryPath) {
-		if seg.Len() == 0 || seg == "." { continue }
+		if seg.Len() == 0 || seg == "." {
+			continue
+		}
 		clean.Push(seg)
 	}
 	clean
 }
 
 fun JoinSegments(segs: List[String]) -> String {
-	if segs.Len() == 0 { return "" }
+	if segs.Len() == 0 {
+		return ""
+	}
 	let sb = StringBuilder.New()
 	var i: I64 = 0
 	for i < segs.Len() {
@@ -65,11 +83,18 @@ fun ParentSegmentsOf(segs: List[String]) -> List[String] {
 }
 
 fun JoinDestPath(destDir: String, relPath: String) -> String {
-	if destDir.EndsWith("/") || destDir.EndsWith("\\") { return destDir + relPath }
+	if destDir.EndsWith("/") || destDir.EndsWith("\\") {
+		return destDir + relPath
+	}
 	destDir + "/" + relPath
 }
 
-fun ResolveSymlinkWithinRoot(baseDirSegs: List[String], target: String, knownSymlinks: Map[String, String], hops: I64) -> String ! TarError {
+fun ResolveSymlinkWithinRoot(
+	baseDirSegs: List[String],
+	target: String,
+	knownSymlinks: Map[String, String],
+	hops: I64,
+) -> String ! TarError {
 	if hops > MAX_SYMLINK_HOPS {
 		return .Err(TarError.New(.LimitExceeded, "tar: symlink cycle or excessive indirection"))
 	}
@@ -136,7 +161,9 @@ fun DirOfPath(path: String) -> String {
 	var i = path.Len() - 1
 	for i >= 0 {
 		if path.ByteAt(i) == b'/' {
-			if i == 0 { return "/" }
+			if i == 0 {
+				return "/"
+			}
 			return path[0..i]
 		}
 		i -= 1
@@ -150,10 +177,12 @@ fun DirOfPath(path: String) -> String {
 @When(BuildTarget.OS == .Windows)
 fun WinExtendedPath(path: String) -> String {
 	let norm = path.Replace("/", "\\")
-	if norm.StartsWith("\\\\?\\") { return norm }
+	if norm.StartsWith(#"\\?\"#) {
+		return norm
+	}
 	let abs = if norm.Len() >= 2 && norm.ByteAt(1) == b':' {
 		norm
-	} else if norm.StartsWith("\\\\") {
+	} else if norm.StartsWith(#"\\"#) {
 		norm
 	} else {
 		let cwd = match os.Cwd() {
@@ -172,10 +201,12 @@ fun WinExtendedPath(path: String) -> String {
 			cwd + "\\" + norm
 		}
 	}
-	let isUnc = abs.StartsWith("\\\\")
+	let isUnc = abs.StartsWith(#"\\"#)
 	let out: List[String] = []
 	for seg in abs.Split("\\") {
-		if seg.Len() == 0 || seg == "." { continue }
+		if seg.Len() == 0 || seg == "." {
+			continue
+		}
 		if seg == ".." {
 			if out.Len() > 1 {
 				_ = out.Pop()
@@ -186,9 +217,9 @@ fun WinExtendedPath(path: String) -> String {
 	}
 	let sb = StringBuilder.New()
 	if isUnc {
-		sb.Append("\\\\?\\UNC\\")
+		sb.Append(#"\\?\UNC\"#)
 	} else {
-		sb.Append("\\\\?\\")
+		sb.Append(#"\\?\"#)
 	}
 	var i: I64 = 0
 	for i < out.Len() {
@@ -211,19 +242,21 @@ fun FsPath(path: String) -> String {
 }
 
 fun TempArchiveTag() -> String {
-	let bytes = match rand.RandomBytes(8) {
+	let bytes = match rand.Bytes(8) {
 		.Ok(v) => v
 		.Err(_) => {
 			let empty: List[U8] = []
 			empty
 		}
 	}
-	if bytes.Len() == 0 { return "${time.NowNanos()}" }
+	if bytes.Len() == 0 {
+		return "${time.NowNanos()}"
+	}
 	let hex = "0123456789abcdef"
 	let sb = StringBuilder.New()
 	for b in bytes {
 		let v = b as I64
-		sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+		sb.AppendByte(hex.ByteAt((v >> 4) & 15))
 		sb.AppendByte(hex.ByteAt(v & 15))
 	}
 	sb.Build()
@@ -237,9 +270,15 @@ fun NewTempArchivePath(tarPath: String) -> String ! TarError {
 	let tag = TempArchiveTag()
 	var attempt: I64 = 0
 	for attempt < 1000 {
-		let suffix = if attempt == 0 { tag } else { tag + "-" + "${attempt}" }
+		let suffix = if attempt == 0 {
+			tag
+		} else {
+			tag + "-" + "${attempt}"
+		}
 		let candidate = base + "/.tmp.tar-" + suffix
-		if !fs.Exists(FsPath(candidate)) { return .Ok(candidate) }
+		if !fs.Exists(FsPath(candidate)) {
+			return .Ok(candidate)
+		}
 		attempt += 1
 	}
 	.Err(TarError.New(.Io, "tar: unable to allocate temporary archive path for: " + tarPath))
@@ -437,7 +476,10 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! TarError 
 				let resolvedRel = try ResolveSymlinkWithinRoot(ParentSegmentsOf(segs), entry.linkname, knownSymlinks, 0)
 				if let .Some(targetBytes) = regularPayloads.Get(resolvedRel) {
 					if let .Err(e) = fs.WriteBytes(FsPath(fullPath), targetBytes.AsSlice()) {
-						return .Err(TarError.New(.Io, "tar: failed to materialize symlink target: " + fullPath + ": " + e.ToString()))
+						return .Err(TarError.New(
+							.Io,
+							"tar: failed to materialize symlink target: " + fullPath + ": " + e.ToString(),
+						))
 					}
 				}
 			}

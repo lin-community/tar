@@ -26,23 +26,23 @@ fun BenchTarEncodeAndDecode(b: ^testing.Bench) {
 		.Err(_) => []
 	}
 
-	b.Run("encode_16x4k", (sb) => {
+	b.Run("encode_16x4k") { sb =>
 		sb.SetBytes(encoded.Len())
-		sb.Iter(() => {
+		sb.Iter { =>
 			match Encode(entries) {
 				.Ok(out) => sb.Keep(out.Len())
 				.Err(_) => {}
 			}
-		})
-	})
+		}
+	}
 
-	b.Run("decode_16x4k", (sb) => {
+	b.Run("decode_16x4k") { sb =>
 		sb.SetBytes(encoded.Len())
-		sb.Iter(() => {
+		sb.Iter { =>
 			match Decode(encoded) {
 				.Ok(es) => sb.Keep(es.Len())
 				.Err(_) => {}
 			}
-		})
-	})
+		}
+	}
 }

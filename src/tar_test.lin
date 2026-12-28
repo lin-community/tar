@@ -63,7 +63,9 @@ fun FormatPaxLine(key: String, val: String) -> String {
 	var guess = 1
 	for true {
 		let prefix = "${guess + body.Len()}"
-		if prefix.Len() == guess { return prefix + body }
+		if prefix.Len() == guess {
+			return prefix + body
+		}
 		guess = prefix.Len()
 	}
 	""
@@ -168,7 +170,16 @@ fun TestMultiEntryBinaryAndBlockBoundaryRoundTrip(t: ^testing.Test) {
 	}
 	// > 0o7777777 exercises base-256 positive integer encoding
 
-	let entries: List[Entry] = [Entry.Dir("pkg"), Entry.Dir("pkg/src"), custom, Entry.Bytes("pkg/raw256.bin", full256, 0o600), Entry.Bytes("pkg/exact512.bin", exact512, 0o644), Entry.Bytes("pkg/over512.bin", over512, 0o644), Entry.Bytes("pkg/empty.bin", emptyPayload, 0o644), Entry.Symlink("pkg/current.lin", "src/main.lin")]
+	let entries: List[Entry] = [
+		Entry.Dir("pkg"),
+		Entry.Dir("pkg/src"),
+		custom,
+		Entry.Bytes("pkg/raw256.bin", full256, 0o600),
+		Entry.Bytes("pkg/exact512.bin", exact512, 0o644),
+		Entry.Bytes("pkg/over512.bin", over512, 0o644),
+		Entry.Bytes("pkg/empty.bin", emptyPayload, 0o644),
+		Entry.Symlink("pkg/current.lin", "src/main.lin"),
+	]
 
 	let archive = MustEncode(t, entries)
 	t.Equal(archive.Len() % 512, 0)
@@ -249,12 +260,16 @@ fun TestLongPathsUstarPrefixAndGnuLongLink(t: ^testing.Test) {
 	t.Equal(unsplittableDecoded[0].Text(), "unsplittable")
 
 	// 3. >260-byte deep path + >100-byte symlink target: GNU 'L' and 'K' @LongLink headers
-	let veryLongPath = RepeatChar(b'd', 90) + "/" + RepeatChar(b'e', 90) + "/" + RepeatChar(b'f', 90) + "/deep_payload.txt"
+	let veryLongPath = RepeatChar(b'd', 90) + "/" + RepeatChar(b'e', 90) + "/" + RepeatChar(b'f', 90) +
+		"/deep_payload.txt"
 	t.Assert(veryLongPath.Len() > 260, "expected >260-byte path")
 	let veryLongTarget = "../" + RepeatChar(b't', 135) + "/target.txt"
 	t.Assert(veryLongTarget.Len() > 100, "expected >100-byte symlink target")
 
-	let gnuArchive = MustEncode(t, [Entry.File(veryLongPath, "gnu-longlink-ok"), Entry.Symlink("nested/long_symlink", veryLongTarget)])
+	let gnuArchive = MustEncode(t, [
+		Entry.File(veryLongPath, "gnu-longlink-ok"),
+		Entry.Symlink("nested/long_symlink", veryLongTarget),
+	])
 	t.Equal(gnuArchive[156], b'L')
 
 	let gnuDecoded = MustDecode(t, gnuArchive)
@@ -276,9 +291,11 @@ fun TestPaxExtendedHeadersAndLegacySignedChecksum(t: ^testing.Test) {
 
 	// Per-entry PAX header ('x') overriding path (UTF-8 + >100 chars), uid, mtime, and vendor attr
 	let paxLongPath = "归档/目录/" + RepeatChar(b'p', 120) + "/配置=v1.toml"
-	let paxPayload = StringToBytes(FormatPaxLine("path", paxLongPath) + FormatPaxLine("uid", "9876543") + FormatPaxLine("mtime", "1712345678.54321") + FormatPaxLine("LIBARCHIVE.xattr.user.tag", "ignored"))
+	let paxPayload = StringToBytes(FormatPaxLine("path", paxLongPath) + FormatPaxLine("uid", "9876543") +
+		FormatPaxLine("mtime", "1712345678.54321") +
+		FormatPaxLine("LIBARCHIVE.xattr.user.tag", "ignored"))
 	AppendRawTarRecord(stream, "PaxHeaders/entry0", b'x', paxPayload)
-	AppendRawTarRecord(stream, "truncated_placeholder.toml", b'0', StringToBytes("title = \"PAX\"\n"))
+	AppendRawTarRecord(stream, "truncated_placeholder.toml", b'0', StringToBytes(#"title = "PAX"\#n"#))
 
 	// Per-entry PAX header ('x') overriding symlink linkpath and unsetting global uname back to ustar header
 	let paxSymTarget = "sub/" + RepeatChar(b'l', 115) + "/real.toml"
@@ -347,7 +364,7 @@ fun TestPaxExtendedHeadersAndLegacySignedChecksum(t: ^testing.Test) {
 	t.Equal(decoded[0].mtime, 1712345678)
 	t.Equal(decoded[0].uname, "global-owner")
 	t.Equal(decoded[0].gname, "global-group")
-	t.Equal(decoded[0].Text(), "title = \"PAX\"\n")
+	t.Equal(decoded[0].Text(), #"title = "PAX"\#n"#)
 
 	t.Equal(decoded[1].path, "links/pax_link")
 	t.Equal(decoded[1].kind, EntryKind.Symlink)
@@ -492,7 +509,13 @@ fun TestAdversarialPathTraversalAndSymlinkRejectionRegression(t: ^testing.Test) 
 	let absoluteEvil = base + "/abs_escape.txt"
 
 	// Tar-Slip paths: parent traversal, nested traversal, absolute path, and backslash separator.
-	let traversalArchive = MustEncode(t, [Entry.File("benign.txt", "ok"), Entry.File("../escape.txt", "pwned"), Entry.File("nested/../../escape2.txt", "pwned"), Entry.File(absoluteEvil, "pwned"), Entry.File("win\\escape.txt", "pwned")])
+	let traversalArchive = MustEncode(t, [
+		Entry.File("benign.txt", "ok"),
+		Entry.File("../escape.txt", "pwned"),
+		Entry.File("nested/../../escape2.txt", "pwned"),
+		Entry.File(absoluteEvil, "pwned"),
+		Entry.File("win\\escape.txt", "pwned"),
+	])
 	if let .Ok(_) = ExtractToDir(traversalArchive, base + "/trav") {
 		t.Fail("expected traversal archive to be rejected")
 	}
@@ -515,7 +538,14 @@ fun TestAdversarialPathTraversalAndSymlinkRejectionRegression(t: ^testing.Test) 
 	if let .Ok(_) = ExtractToDir(chainSym, base + "/sym_chain") {
 		t.Fail("expected 2-hop symlink chain escape rejection")
 	}
-	let throughSym = MustEncode(t, [Entry.Dir("real"), Entry.Symlink("alias", "real"), Entry.File("alias/inside.txt", "blocked")])
+	let throughSym = MustEncode(
+		t,
+		[
+			Entry.Dir("real"),
+			Entry.Symlink("alias", "real"),
+			Entry.File("alias/inside.txt", "blocked"),
+		],
+	)
 	if let .Ok(_) = ExtractToDir(throughSym, base + "/sym_through") {
 		t.Fail("expected write-through symlink component rejection")
 	}
@@ -529,9 +559,16 @@ fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 	let extractDir = baseDir + "/extracted"
 
 	let binPayload = AllByteValues()
-	let longRelPath = "deep/" + RepeatChar(b's', 95) + "/" + RepeatChar(b'u', 95) + "/" + RepeatChar(b'b', 80) + "/leaf.txt"
+	let longRelPath = "deep/" + RepeatChar(b's', 95) + "/" + RepeatChar(b'u', 95) + "/" + RepeatChar(b'b', 80) +
+		"/leaf.txt"
 
-	let entries: List[Entry] = [Entry.Dir("assets"), Entry.File("README.md", "# Lin Tar Bundle\n"), Entry.Bytes("assets/bytes.bin", binPayload, 0o600), Entry.File(longRelPath, "deep-leaf-ok"), Entry.Symlink("assets/readme_alias.md", "../README.md")]
+	let entries: List[Entry] = [
+		Entry.Dir("assets"),
+		Entry.File("README.md", "# Lin Tar Bundle\n"),
+		Entry.Bytes("assets/bytes.bin", binPayload, 0o600),
+		Entry.File(longRelPath, "deep-leaf-ok"),
+		Entry.Symlink("assets/readme_alias.md", "../README.md"),
+	]
 
 	match WriteArchive(archivePath, entries) {
 		.Ok(_) => {}
@@ -611,12 +648,19 @@ fun TestFilesystemReadWriteAndSafeExtraction(t: ^testing.Test) {
 		t.Fail("expected ExtractToDir to reject 2-hop symlink chain escape")
 	}
 
-	let traverseSymArchive = MustEncode(t, [Entry.Dir("real"), Entry.Symlink("alias_dir", "real"), Entry.File("alias_dir/inside.txt", "blocked")])
+	let traverseSymArchive = MustEncode(t, [
+		Entry.Dir("real"),
+		Entry.Symlink("alias_dir", "real"),
+		Entry.File("alias_dir/inside.txt", "blocked"),
+	])
 	if let .Ok(_) = ExtractToDir(traverseSymArchive, baseDir + "/sym4") {
 		t.Fail("expected ExtractToDir to reject writing file through symlink component")
 	}
 
-	let conflictSymArchive = MustEncode(t, [Entry.File("existing.txt", "first"), Entry.Symlink("existing.txt", "other.txt")])
+	let conflictSymArchive = MustEncode(
+		t,
+		[Entry.File("existing.txt", "first"), Entry.Symlink("existing.txt", "other.txt")],
+	)
 	if let .Ok(_) = ExtractToDir(conflictSymArchive, baseDir + "/sym5") {
 		t.Fail("expected ExtractToDir to reject symlink overwriting existing regular file")
 	}
@@ -703,7 +747,14 @@ fun TestEmptyFilesLongNamesDirsSymlinksAndChecksumErrors(t: ^testing.Test) {
 	let over255 = RepeatChar(b'q', 155) + "/" + RepeatChar(b'm', 101)
 	t.Equal(over255.Len(), 257)
 
-	let entries: List[Entry] = [Entry.File("empty.txt", ""), Entry.Dir("sub/"), Entry.File(exact100, ""), Entry.File(exact255, "255-ok"), Entry.File(over255, "257-ok"), Entry.Symlink("sub/link", "../empty.txt")]
+	let entries: List[Entry] = [
+		Entry.File("empty.txt", ""),
+		Entry.Dir("sub/"),
+		Entry.File(exact100, ""),
+		Entry.File(exact255, "255-ok"),
+		Entry.File(over255, "257-ok"),
+		Entry.Symlink("sub/link", "../empty.txt"),
+	]
 	let raw = MustEncode(t, entries)
 	let dec = MustDecode(t, raw)
 	t.Equal(dec.Len(), 6)
@@ -938,7 +989,8 @@ fun TestPaxRecordLengthAndSizeValidationBoundaries(t: ^testing.Test) {
 	let longTarget = "../" + RepeatChar(b't', 160) + "/target.txt"
 	let payloadText = RepeatChar(b'Z', 700)
 	let stream: List[U8] = []
-	let paxPayload = StringToBytes(FormatPaxLine("path", longPath) + FormatPaxLine("linkpath", longTarget) + FormatPaxLine("size", "700") + FormatPaxLine("SCHILY.xattr.user.note", "unknown-key"))
+	let paxPayload = StringToBytes(FormatPaxLine("path", longPath) + FormatPaxLine("linkpath", longTarget) +
+		FormatPaxLine("size", "700") + FormatPaxLine("SCHILY.xattr.user.note", "unknown-key"))
 	AppendRawTarRecord(stream, "PaxHeaders/long", b'x', paxPayload)
 	let hdr = NewZeroBlock()
 	WriteStringField(hdr, 0, 100, "placeholder.txt")
@@ -1021,7 +1073,9 @@ fun TestPaxRecordLengthAndSizeValidationBoundaries(t: ^testing.Test) {
 
 @Test
 fun TestMalformedPaxSizeAndRecordLengths(t: ^testing.Test) {
-	let badSizes: List[String] = ["abc", "-1", "+5", "12.5", " 5", "5 ", "9223372036854775808", "999999999999999999999999999"]
+	let badSizes: List[String] = [
+		"abc", "-1", "+5", "12.5", " 5", "5 ", "9223372036854775808", "999999999999999999999999999",
+	]
 	for bad in badSizes {
 		let s: List[U8] = []
 		let payload = StringToBytes(FormatPaxLine("size", bad))
@@ -1222,7 +1276,9 @@ fun TestWriteArchiveAtomicReplaceAndCleanup(t: ^testing.Test) {
 }
 
 fun CreateSymlinkForTest(target: String, linkPath: String) -> Bool {
-	if !BuildTarget.IS_UNIX { return false }
+	if !BuildTarget.IS_UNIX {
+		return false
+	}
 	var cmd = process.Command.New("ln")
 	let args = ["-s", target, linkPath]
 	cmd.Args(args.AsSlice())
