@@ -1,10 +1,12 @@
 # tar
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer, and safe filesystem extractor for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Features
 
-- **Pure Lin, Native 0.21.0 APIs**: Pure Lin built on Lin's standard library (`std.fs`, `std.io`, `std.os`, `std.rand`, `std.strings`, `std.time`), with the pure-Lin `lin-community/bytes` package used only by test fixtures. Production paths use native `List`/`Slice` bulk appends, `Slice[U8]` equality, and `String.FromBytes`. No FFI required.
+- **Pure Lin, Native 0.22.0 APIs**: Pure Lin built on Lin's standard library (`std.fs`, `std.io`, `std.os`, `std.rand.Bytes`, `std.strings`, `std.time`), with the pure-Lin `lin-community/bytes` package (`>=0.3.1`) used only by test fixtures. Production paths use native `List`/`Slice` bulk appends, `Slice[U8]` equality, `String.FromBytes`, and `@NoGC` pure block/checksum/field helpers. No FFI required.
 - **Structured `TarError` API (`0.2.0`)**: `Encode`, `Decode`, `WriteArchive`, `ReadArchive`, and `ExtractToDir` directly return `! TarError` with `TarErrorKind` (`InvalidInput`, `Truncated`, `InvalidHeader`, `InvalidChecksum`, `UnsafePath`, `LimitExceeded`, `Io`). Both `TarErrorKind` and `TarError` implement `Eq` and `ToString`. `EncodeChecked`, `DecodeChecked`, and `ExtractToDirChecked` remain as thin compatibility aliases.
 - **Streaming `std.io` Wrappers**: `TarReader[R]` and `TarWriter[W]` enforce `IsSafePath` and configurable `TarLimits` (`maxArchiveBytes`, `maxEntries`).
 - **POSIX.1-1988 `ustar` Binary Encoder (`Encode`)**: Builds standard 512-byte header blocks (`ustar\0` version `00`), octal and GNU base-256 numeric fields, unsigned header checksums, 512-byte payload padding, and two 512-byte EOF zero blocks.
@@ -23,8 +25,10 @@ Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer,
 
 ```toml
 [dependencies]
-"lin-community/tar" = "0.2.0"
+"lin-community/tar" = "0.2.1"
 ```
+
+Requires Lin `>=0.22.0`.
 
 ```bash
 lin fetch
