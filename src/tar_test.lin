@@ -2,7 +2,6 @@
 
 import bytes
 import std.fs
-import std.process
 import std.testing
 
 fun AllByteValues() -> List[U8] {
@@ -1273,19 +1272,6 @@ fun TestWriteArchiveAtomicReplaceAndCleanup(t: ^testing.Test) {
 	}
 	t.Assert(!fs.Exists(missingParent), "archive must not exist when parent is missing")
 	t.Equal(CountTempFilesIn(t, baseDir), 0)
-}
-
-fun CreateSymlinkForTest(target: String, linkPath: String) -> Bool {
-	if !BuildTarget.IS_UNIX {
-		return false
-	}
-	var cmd = process.Command.New("ln")
-	let args = ["-s", target, linkPath]
-	cmd.Args(args.AsSlice())
-	match cmd.Output() {
-		.Ok(o) => o.IsSuccess()
-		.Err(_) => false
-	}
 }
 
 @Test

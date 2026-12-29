@@ -377,12 +377,55 @@ fun GuardExtractionTarget(destDir: String, entryPath: String, isDirectory: Bool)
 	.Ok(.())
 }
 
-/// Safely extracts `archiveBytes` into `destDir`, rejecting Tar-Slip (`..`, absolute, drive-prefixed) paths and any symlink escaping `destDir`. Returns the number of extracted entries.
+/// Default maximum entry count allowed by `ExtractToDir`.
+pub const DEFAULT_MAX_EXTRACT_ENTRIES: I64 = 16_384
+
+/// Default maximum single-entry payload size (256 MiB) allowed by `ExtractToDir`.
+pub const DEFAULT_MAX_EXTRACT_ENTRY_BYTES: I64 = 268_435_456
+
+/// Default maximum total materialized bytes (256 MiB) allowed by `ExtractToDir`.
+pub const DEFAULT_MAX_EXTRACT_TOTAL_BYTES: I64 = 268_435_456
+
+/// Configurable security and resource limits for `ExtractToDirWithLimits`.
+pub struct ExtractLimits {
+	pub maxEntries: I64 = DEFAULT_MAX_EXTRACT_ENTRIES
+	pub maxEntryBytes: I64 = DEFAULT_MAX_EXTRACT_ENTRY_BYTES
+	pub maxTotalBytes: I64 = DEFAULT_MAX_EXTRACT_TOTAL_BYTES
+	pub allowSymlinks: Bool = true
+}
+
+def ExtractLimits {
+	/// Returns default extraction limits (16,384 entries, 256 MiB per-entry/total, safe internal symlinks allowed).
+	pub fun Default() -> ExtractLimits {
+		ExtractLimits{}
+	}
+
+	/// Returns strict extraction limits with symbolic link entries disabled.
+	pub fun Strict() -> ExtractLimits {
+		ExtractLimits{ allowSymlinks: false }
+	}
+
+	/// Validates that all configured extraction limits are non-negative.
+	pub fun Validate(self) -> Unit ! TarError {
+		if self.maxEntries < 0 || self.maxEntryBytes < 0 || self.maxTotalBytes < 0 {
+			return .Err(TarError.New(.InvalidInput, "tar: extraction limits cannot be negative"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Safely extracts `archiveBytes` into `destDir`, rejecting Tar-Slip (`..`, absolute, drive-prefixed) paths, any symlink escaping `destDir`, and archives exceeding default extraction limits. Returns the number of extracted entries.
 pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! TarError {
+	ExtractToDirWithLimits(archiveBytes, destDir, ExtractLimits.Default())
+}
+
+/// Safely extracts `archiveBytes` into `destDir` while enforcing `limits` (entry count, per-entry size, total materialized bytes including symlink amplification, and symlink policy).
+pub fun ExtractToDirWithLimits(archiveBytes: List[U8], destDir: String, limits: ExtractLimits) -> I64 ! TarError {
 	if destDir.Len() == 0 || ContainsNul(destDir) {
 		return .Err(TarError.New(.InvalidInput, "tar: invalid destination directory"))
 	}
-	let entries = try Decode(archiveBytes)
+	try limits.Validate()
+	let entries = try DecodeWithLimits(archiveBytes, limits.maxEntries, limits.maxEntryBytes, limits.maxTotalBytes)
 
 	// Pre-flight security validation pass before touching the filesystem
 	let knownSymlinks: Map[String, String] = [:]
@@ -390,6 +433,7 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! TarError 
 	let regularPayloads: Map[String, List[U8]] = [:]
 	let cleanPaths = List[String].WithCapacity(entries.Len())
 	let cleanParentDirs = List[String].WithCapacity(entries.Len())
+	var totalMaterializedBytes: I64 = 0
 
 	for entry in entries {
 		if !IsSafePath(entry.path) {
@@ -410,6 +454,9 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! TarError 
 
 		let parentSegs = ParentSegmentsOf(segs)
 		if entry.kind == .Symlink {
+			if !limits.allowSymlinks {
+				return .Err(TarError.New(.UnsafePath, "tar: symlink entries are disabled by extraction policy: " + entry.path))
+			}
 			if seenNonSymlinks.Has(relPath) {
 				return .Err(TarError.New(.UnsafePath, "tar: symlink conflicts with existing file or directory: " + entry.path))
 			}
@@ -422,6 +469,14 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! TarError 
 				seenNonSymlinks.Add(JoinSegments(dirAcc))
 			}
 			if entry.kind == .Regular {
+				let payloadLen = entry.data.Len()
+				if payloadLen > limits.maxEntryBytes {
+					return .Err(TarError.New(.LimitExceeded, "tar: entry exceeds maxEntryBytes: " + entry.path))
+				}
+				if limits.maxTotalBytes - totalMaterializedBytes < payloadLen {
+					return .Err(TarError.New(.LimitExceeded, "tar: extracted bytes exceed maxTotalBytes"))
+				}
+				totalMaterializedBytes += payloadLen
 				regularPayloads.Set(relPath, entry.data)
 			}
 		}
@@ -430,12 +485,22 @@ pub fun ExtractToDir(archiveBytes: List[U8], destDir: String) -> I64 ! TarError 
 		cleanParentDirs.Push(JoinSegments(parentSegs))
 	}
 
-	// Second check: ensure forward-referencing symlinks also remain inside destDir
+	// Second check: ensure forward-referencing symlinks remain inside destDir and cannot amplify disk writes past maxTotalBytes
 	for entry in entries {
 		if entry.kind == .Symlink {
 			let segs = CleanSafeSegments(entry.path)
 			let parentSegs = ParentSegmentsOf(segs)
-			_ = try ResolveSymlinkWithinRoot(parentSegs, entry.linkname, knownSymlinks, 0)
+			let resolvedRel = try ResolveSymlinkWithinRoot(parentSegs, entry.linkname, knownSymlinks, 0)
+			if let .Some(targetBytes) = regularPayloads.Get(resolvedRel) {
+				let matLen = targetBytes.Len()
+				if matLen > limits.maxEntryBytes {
+					return .Err(TarError.New(.LimitExceeded, "tar: materialized symlink exceeds maxEntryBytes: " + entry.path))
+				}
+				if limits.maxTotalBytes - totalMaterializedBytes < matLen {
+					return .Err(TarError.New(.LimitExceeded, "tar: materialized symlink amplification exceeds maxTotalBytes"))
+				}
+				totalMaterializedBytes += matLen
+			}
 		}
 	}
 

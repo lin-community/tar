@@ -1,5 +1,29 @@
 /// Decodes a tar archive byte stream into a list of `Entry` values (supporting POSIX `ustar` `prefix`, GNU `'L'`/`'K'` long names/links, PAX `'x'`/`'g'` extended headers, and both unsigned and legacy signed header checksums).
 pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! TarError {
+	DecodeInternal(archiveBytes, false, 0, 0, 0)
+}
+
+/// Decodes a tar archive byte stream enforcing strict entry count, per-entry payload byte,
+/// and total archive payload byte limits before allocating entry payloads.
+pub fun DecodeWithLimits(
+	archiveBytes: List[U8],
+	maxEntries: I64,
+	maxEntryBytes: I64,
+	maxTotalBytes: I64,
+) -> List[Entry] ! TarError {
+	if maxEntries < 0 || maxEntryBytes < 0 || maxTotalBytes < 0 {
+		return .Err(TarError.New(.InvalidInput, "tar: decode limits cannot be negative"))
+	}
+	DecodeInternal(archiveBytes, true, maxEntries, maxEntryBytes, maxTotalBytes)
+}
+
+fun DecodeInternal(
+	archiveBytes: List[U8],
+	enforceLimits: Bool,
+	maxEntries: I64,
+	maxEntryBytes: I64,
+	maxTotalBytes: I64,
+) -> List[Entry] ! TarError {
 	let entries: List[Entry] = []
 	if archiveBytes.Len() == 0 {
 		return .Ok(entries)
@@ -10,6 +34,7 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! TarError {
 	var hasNextPax = false
 	var nextGnuPath: ?String = .None
 	var nextGnuLink: ?String = .None
+	var totalPayloadBytes: I64 = 0
 
 	var off: I64 = 0
 	for off < archiveBytes.Len() {
@@ -248,6 +273,21 @@ pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! TarError {
 			kind = .Symlink
 		} else {
 			return .Err(TarError.New(.InvalidHeader, "tar: unsupported entry typeflag: ${typeFlag as I64}"))
+		}
+
+		if enforceLimits {
+			if entries.Len() >= maxEntries {
+				return .Err(TarError.New(.LimitExceeded, "tar: entry count exceeds configured limit"))
+			}
+			if kind == .Regular {
+				if size > maxEntryBytes {
+					return .Err(TarError.New(.LimitExceeded, "tar: entry payload exceeds configured maxEntryBytes: " + resolvedPath))
+				}
+				if maxTotalBytes - totalPayloadBytes < size {
+					return .Err(TarError.New(.LimitExceeded, "tar: archive payload exceeds configured maxTotalBytes"))
+				}
+				totalPayloadBytes += size
+			}
 		}
 
 		let entryData: List[U8] = if kind == .Regular && size > 0 {
