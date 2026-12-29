@@ -1,5 +1,7 @@
 //! Pure-Lin POSIX.1-1988 `ustar` and GNU/PAX-compatible tar archive reader, writer, and safe filesystem extractor.
 
+import core.mem
+
 // POSIX.1-1988 ustar 512-byte header layout constants (IEEE Std 1003.1-1988).
 const BLOCK_SIZE: I64 = 512
 const EOF_ZERO_BLOCKS: I64 = 2
@@ -63,14 +65,7 @@ pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
 
 @NoGC
 fun ContainsNul(s: String) -> Bool {
-	var i: I64 = 0
-	for i < s.Len() {
-		if s.ByteAt(i) == 0 as U8 {
-			return true
-		}
-		i += 1
-	}
-	false
+	ContainsNulSimd(s)
 }
 
 /// Kind of an entry stored in a tar archive (`48` `'0'` regular, `53` `'5'` directory, `50` `'2'` symlink).
@@ -176,6 +171,58 @@ def Entry {
 	}
 }
 
+/// Zero-copy view of a single decoded tar archive entry whose payload `data` borrows directly from the source `Slice[U8]`.
+pub struct TarSliceEntry {
+	pub path: String
+	pub kind: EntryKind = .Regular
+	pub mode: I64 = 0o644
+	pub uid: I64 = 0
+	pub gid: I64 = 0
+	pub mtime: I64 = 0
+	pub uname: String = ""
+	pub gname: String = ""
+	pub linkname: String = ""
+	pub data: Slice[U8]
+}
+
+def TarSliceEntry {
+	/// Decodes the borrowed payload bytes into a `String`.
+	pub fun Text(self) -> String {
+		if self.data.Len() == 0 {
+			return ""
+		}
+		String.FromBytes(self.data)
+	}
+
+	/// Returns the payload size of the entry in bytes.
+	pub fun Size(self) -> I64 {
+		self.data.Len()
+	}
+
+	/// Materializes an owned `Entry` by copying the borrowed payload slice.
+	pub fun ToEntry(self) -> Entry {
+		let entryData: List[U8] = if self.kind == .Regular && self.data.Len() > 0 {
+			let out = List[U8].WithCapacity(self.data.Len())
+			out.AppendSlice(self.data)
+			out
+		} else {
+			[]
+		}
+		Entry{
+			path: self.path
+			kind: self.kind
+			mode: self.mode
+			uid: self.uid
+			gid: self.gid
+			mtime: self.mtime
+			uname: self.uname
+			gname: self.gname
+			linkname: self.linkname
+			data: entryData
+		}
+	}
+}
+
 fun CloneBytes(data: List[U8]) -> List[U8] {
 	let n = data.Len()
 	let out = List[U8].WithCapacity(n)
@@ -201,88 +248,71 @@ fun CopyBytesRange(data: List[U8], start: I64, endExclusive: I64) -> List[U8] {
 }
 
 fun NewZeroBlock() -> List[U8] {
+	let zeros: Array[U8, 512] = Array.Zero()
 	let blk = List[U8].WithCapacity(BLOCK_SIZE)
-	var i: I64 = 0
-	for i < BLOCK_SIZE {
-		blk.Push(0 as U8)
-		i += 1
-	}
+	blk.AppendSlice(zeros.AsSlice())
 	blk
 }
 
 @NoGC
 fun ResetZeroBlock(blk: List[U8]) {
-	var i: I64 = 0
-	for i < BLOCK_SIZE {
-		blk.Set(i, 0 as U8)
-		i += 1
+	if blk.Len() < BLOCK_SIZE {
+		return
+	}
+	let sl = blk.AsSlice()
+	fixed (sl) {
+		// SAFETY: `blk.Len() >= BLOCK_SIZE` was checked above and `sl` is pinned by `fixed`.
+		unsafe {
+			mem.Zero(sl.AsPtr(), BLOCK_SIZE)
+		}
 	}
 }
 
 @NoGC
 fun WriteStringField(hdr: List[U8], offset: I64, maxLen: I64, s: String) {
-	let limit = if s.Len() < maxLen { s.Len() } else { maxLen }
-	var i: I64 = 0
-	for i < limit {
-		hdr.Set(offset + i, s.ByteAt(i))
-		i += 1
+	let n = s.Len()
+	if n == 0 || maxLen <= 0 || offset < 0 || offset >= hdr.Len() {
+		return
+	}
+	var limit = if n < maxLen { n } else { maxLen }
+	let avail = hdr.Len() - offset
+	if limit > avail {
+		limit = avail
+	}
+	let sl = hdr.AsSlice()
+	fixed (sl) {
+		// SAFETY: `offset >= 0` and `offset + limit <= hdr.Len()`, and `sl` is pinned by `fixed`.
+		unsafe {
+			WriteStringFieldPtr(sl.AsPtr(), offset, limit, s)
+		}
 	}
 }
 
 fun WriteNumericField(hdr: List[U8], offset: I64, width: I64, value: I64) -> Unit ! TarError {
-	if value < 0 {
-		return .Err(TarError.New(.InvalidInput, "tar: negative numeric header value"))
+	if offset < 0 || width < 2 || offset + width > hdr.Len() {
+		return .Err(TarError.New(.InvalidInput, "tar: numeric field out of header bounds"))
 	}
-	let octDigits = width - 1
-	let maxOctal = (1 << (octDigits * 3)) - 1
-	if value <= maxOctal {
-		var rem = value
-		var idx = octDigits - 1
-		for idx >= 0 {
-			hdr.Set(offset + idx, (b'0' as I64 + (rem & 7)) as U8)
-			rem = rem >> 3
-			idx -= 1
+	let sl = hdr.AsSlice()
+	fixed (sl) {
+		// SAFETY: bounds `offset >= 0 && offset + width <= hdr.Len()` checked above; `sl` is pinned.
+		unsafe {
+			WriteNumericFieldPtr(sl.AsPtr(), offset, width, value)
 		}
-		hdr.Set(offset + width - 1, 0 as U8)
-		return .Ok(.())
 	}
-	// GNU/STAR base-256 big-endian extension for large positive integers
-	var rem = value as U64
-	var idx = width - 1
-	for idx >= 1 {
-		hdr.Set(offset + idx, (rem & (0xff as U64)) as U8)
-		rem = rem >> (8 as U64)
-		idx -= 1
-	}
-	if rem > 0x3f as U64 {
-		return .Err(TarError.New(.LimitExceeded, "tar: numeric field exceeds base-256 capacity"))
-	}
-	hdr.Set(offset, ((0x80 as U64) | rem) as U8)
-	.Ok(.())
 }
 
 @NoGC
 fun FinalizeHeaderChecksum(hdr: List[U8]) {
-	var i: I64 = HDR_CHKSUM_OFF
-	for i < HDR_CHKSUM_OFF + HDR_CHKSUM_LEN {
-		hdr.Set(i, b' ')
-		i += 1
+	if hdr.Len() < BLOCK_SIZE {
+		return
 	}
-	var sum: I64 = 0
-	i = 0
-	for i < BLOCK_SIZE {
-		sum += hdr[i] as I64
-		i += 1
+	let sl = hdr.AsSlice()
+	fixed (sl) {
+		// SAFETY: `hdr.Len() >= BLOCK_SIZE` checked above and `sl` is pinned by `fixed`.
+		unsafe {
+			FinalizeHeaderChecksumPtr(sl.AsPtr())
+		}
 	}
-	var rem = sum
-	var idx: I64 = 5
-	for idx >= 0 {
-		hdr.Set(HDR_CHKSUM_OFF + idx, (b'0' as I64 + (rem & 7)) as U8)
-		rem = rem >> 3
-		idx -= 1
-	}
-	hdr.Set(HDR_CHKSUM_OFF + 6, 0 as U8)
-	hdr.Set(HDR_CHKSUM_OFF + 7, b' ')
 }
 
 fun SplitUstarPath(path: String) -> struct(Bool, String, String) {
@@ -384,25 +414,16 @@ fun WriteUstarHeaderInto(
 	uname: String,
 	gname: String,
 ) -> Unit ! TarError {
-	ResetZeroBlock(hdr)
-	WriteStringField(hdr, HDR_NAME_OFF, HDR_NAME_LEN, name)
-	try WriteNumericField(hdr, HDR_MODE_OFF, HDR_MODE_LEN, mode & 0o7777777)
-	try WriteNumericField(hdr, HDR_UID_OFF, HDR_UID_LEN, uid)
-	try WriteNumericField(hdr, HDR_GID_OFF, HDR_GID_LEN, gid)
-	try WriteNumericField(hdr, HDR_SIZE_OFF, HDR_SIZE_LEN, size)
-	try WriteNumericField(hdr, HDR_MTIME_OFF, HDR_MTIME_LEN, mtime)
-	hdr.Set(HDR_TYPEFLAG_OFF, typeFlag)
-	WriteStringField(hdr, HDR_LINKNAME_OFF, HDR_LINKNAME_LEN, linkname)
-	// POSIX.1-1988 ustar\0 magic + "00" version
-	WriteStringField(hdr, HDR_MAGIC_OFF, HDR_MAGIC_LEN, "ustar")
-	hdr.Set(HDR_MAGIC_OFF + 5, 0 as U8)
-	hdr.Set(HDR_VERSION_OFF, b'0')
-	hdr.Set(HDR_VERSION_OFF + 1, b'0')
-	WriteStringField(hdr, HDR_UNAME_OFF, HDR_UNAME_LEN, uname)
-	WriteStringField(hdr, HDR_GNAME_OFF, HDR_GNAME_LEN, gname)
-	WriteStringField(hdr, HDR_PREFIX_OFF, HDR_PREFIX_LEN, prefix)
-	FinalizeHeaderChecksum(hdr)
-	.Ok(.())
+	if hdr.Len() < BLOCK_SIZE {
+		return .Err(TarError.New(.InvalidInput, "tar: header buffer shorter than 512 bytes"))
+	}
+	let sl = hdr.AsSlice()
+	fixed (sl) {
+		// SAFETY: `hdr.Len() >= BLOCK_SIZE` checked above and `sl` is pinned by `fixed`.
+		unsafe {
+			WriteUstarHeaderPtr(sl.AsPtr(), name, prefix, mode, uid, gid, size, mtime, typeFlag, linkname, uname, gname)
+		}
+	}
 }
 
 fun AppendBlock(out: List[U8], blk: List[U8]) {

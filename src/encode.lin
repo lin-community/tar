@@ -1,18 +1,8 @@
-/// Encodes `entries` into a POSIX.1-1988 `ustar` tar byte stream (with automatic `ustar` `prefix` splitting, GNU `././@LongLink` fallback for paths > 255 bytes or unsplittable long names/links, 512-byte block padding, and two 512-byte EOF zero blocks).
-pub fun Encode(entries: List[Entry]) -> List[U8] ! TarError {
-	let totalSize = try EstimateEncodedSize(entries)
-	let out = List[U8].WithCapacity(totalSize)
-	let hdrBuf = NewZeroBlock()
-	let zeroBlock = NewZeroBlock()
+fun ValidateAndEstimateEncodedSize(entries: List[Entry]) -> I64 ! TarError {
+	var total: I64 = BLOCK_SIZE * EOF_ZERO_BLOCKS
 	for entry in entries {
 		if entry.path.Len() == 0 {
 			return .Err(TarError.New(.InvalidInput, "tar: entry path cannot be empty"))
-		}
-		if ContainsNul(entry.path) {
-			return .Err(TarError.New(.InvalidInput, "tar: entry path contains NUL byte"))
-		}
-		if ContainsNul(entry.linkname) || ContainsNul(entry.uname) || ContainsNul(entry.gname) {
-			return .Err(TarError.New(.InvalidInput, "tar: entry metadata string contains NUL byte"))
 		}
 		if entry.mode < 0 || entry.uid < 0 || entry.gid < 0 || entry.mtime < 0 {
 			return .Err(TarError.New(.InvalidInput, "tar: entry numeric metadata cannot be negative"))
@@ -25,20 +15,98 @@ pub fun Encode(entries: List[Entry]) -> List[U8] ! TarError {
 		}
 
 		if entry.kind == .Symlink && entry.linkname.Len() > HDR_LINKNAME_LEN {
-			try AppendGnuLongHeader(out, hdrBuf, zeroBlock, b'K', entry.linkname)
+			if ContainsNulSimd(entry.linkname) {
+				return .Err(TarError.New(.InvalidInput, "tar: entry metadata string contains NUL byte"))
+			}
+			let linkBytes = try NulTerminatedLength(entry.linkname.Len())
+			total = try CheckedAddSize(total, BLOCK_SIZE)
+			total = try CheckedAddSize(total, try PaddedBlockSize(linkBytes))
+		}
+		if entry.path.Len() > HDR_NAME_LEN {
+			if ContainsNulSimd(entry.path) {
+				return .Err(TarError.New(.InvalidInput, "tar: entry path contains NUL byte"))
+			}
+			let split = SplitUstarPath(entry.path)
+			if !split.0 {
+				let pathBytes = try NulTerminatedLength(entry.path.Len())
+				total = try CheckedAddSize(total, BLOCK_SIZE)
+				total = try CheckedAddSize(total, try PaddedBlockSize(pathBytes))
+			}
+		}
+		total = try CheckedAddSize(total, BLOCK_SIZE)
+		if entry.kind == .Regular && entry.data.Len() > 0 {
+			total = try CheckedAddSize(total, try PaddedBlockSize(entry.data.Len()))
+		}
+	}
+	.Ok(total)
+}
+
+fun RollbackBytes(dst: List[U8], targetLen: I64) {
+	for dst.Len() > targetLen {
+		_ = dst.Pop()
+	}
+}
+
+fun AppendGnuLongHeaderInto(dst: List[U8], typeFlag: U8, text: String, zeroSlice: Slice[U8]) -> Unit ! TarError {
+	let hdr: Array[U8, 512] = Array.Zero()
+	let payloadLen = text.Len() + 1
+	// SAFETY: `hdr` is a local 512-byte stack array, valid for `[0, 512)` writes.
+	try (unsafe {
+		WriteUstarHeaderPtr(
+			hdr.AsPtr(),
+			"././@LongLink",
+			"",
+			DEFAULT_FILE_MODE,
+			0,
+			0,
+			payloadLen,
+			0,
+			typeFlag,
+			"",
+			"",
+			"",
+		)
+	})
+	dst.AppendSlice(hdr.AsSlice())
+	if text.Len() > 0 {
+		dst.AppendSlice(text.Bytes())
+	}
+	dst.Push(0u8)
+	let rem = payloadLen & BLOCK_SIZE - 1
+	if rem != 0 {
+		dst.AppendSlice(zeroSlice[0..BLOCK_SIZE - rem])
+	}
+	.Ok(.())
+}
+
+fun EncodeValidatedInto(entries: List[Entry], dst: List[U8], startLen: I64) -> I64 ! TarError {
+	let hdr: Array[U8, 512] = Array.Zero()
+	let zeros: Array[U8, 512] = Array.Zero()
+	let zeroSlice = zeros.AsSlice()
+
+	for entry in entries {
+		if entry.kind == .Symlink && entry.linkname.Len() > HDR_LINKNAME_LEN {
+			if let .Err(e) = AppendGnuLongHeaderInto(dst, b'K', entry.linkname, zeroSlice) {
+				RollbackBytes(dst, startLen)
+				return .Err(e)
+			}
 		}
 
-		let split = SplitUstarPath(entry.path)
-		var hdrName = split.2
-		var hdrPrefix = split.1
-		if !split.0 {
-			try AppendGnuLongHeader(out, hdrBuf, zeroBlock, b'L', entry.path)
-			hdrName = if entry.path.Len() > HDR_NAME_LEN {
-				entry.path[0..HDR_NAME_LEN]
+		var hdrName = entry.path
+		var hdrPrefix = ""
+		if entry.path.Len() > HDR_NAME_LEN {
+			let split = SplitUstarPath(entry.path)
+			if split.0 {
+				hdrPrefix = split.1
+				hdrName = split.2
 			} else {
-				entry.path
+				if let .Err(e) = AppendGnuLongHeaderInto(dst, b'L', entry.path, zeroSlice) {
+					RollbackBytes(dst, startLen)
+					return .Err(e)
+				}
+				hdrName = entry.path[0..HDR_NAME_LEN]
+				hdrPrefix = ""
 			}
-			hdrPrefix = ""
 		}
 
 		let payloadSize = if entry.kind == .Regular {
@@ -46,41 +114,71 @@ pub fun Encode(entries: List[Entry]) -> List[U8] ! TarError {
 		} else {
 			0
 		}
-		try WriteUstarHeaderInto(
-			hdrBuf,
-			hdrName,
-			hdrPrefix,
-			entry.mode,
-			entry.uid,
-			entry.gid,
-			payloadSize,
-			entry.mtime,
-			entry.kind.TypeFlag(),
-			entry.linkname,
-			entry.uname,
-			entry.gname,
-		)
-		AppendBlock(out, hdrBuf)
+		// SAFETY: `hdr` is a local 512-byte stack array, valid for `[0, 512)` writes.
+		let writeRes = unsafe {
+			WriteUstarHeaderCheckedPtr(
+				hdr.AsPtr(),
+				hdrName,
+				hdrPrefix,
+				entry.mode,
+				entry.uid,
+				entry.gid,
+				payloadSize,
+				entry.mtime,
+				entry.kind.TypeFlag(),
+				entry.linkname,
+				entry.uname,
+				entry.gname,
+			)
+		}
+		if let .Err(e) = writeRes {
+			RollbackBytes(dst, startLen)
+			return .Err(e)
+		}
+		dst.AppendSlice(hdr.AsSlice())
 		if payloadSize > 0 {
-			AppendPayloadAndPad512(out, entry.data, zeroBlock)
+			dst.AppendSlice(entry.data.AsSlice())
+			let rem = payloadSize & BLOCK_SIZE - 1
+			if rem != 0 {
+				dst.AppendSlice(zeroSlice[0..BLOCK_SIZE - rem])
+			}
 		}
 	}
 
 	// Two 512-byte zero blocks marking end-of-archive
-	AppendBlock(out, zeroBlock)
-	AppendBlock(out, zeroBlock)
+	dst.AppendSlice(zeroSlice)
+	dst.AppendSlice(zeroSlice)
+	.Ok(dst.Len() - startLen)
+}
+
+/// Appends `entries` encoded as a POSIX.1-1988 `ustar` tar byte stream directly into `dst`, returning the number of bytes appended.
+/// Preserves any existing prefix in `dst` and leaves `dst` unchanged on error.
+pub fun EncodeInto(entries: List[Entry], dst: List[U8]) -> I64 ! TarError {
+	let totalSize = try ValidateAndEstimateEncodedSize(entries)
+	let startLen = dst.Len()
+	dst.Reserve(totalSize)
+	EncodeValidatedInto(entries, dst, startLen)
+}
+
+/// Encodes `entries` into a POSIX.1-1988 `ustar` tar byte stream (with automatic `ustar` `prefix` splitting, GNU `././@LongLink` fallback for paths > 255 bytes or unsplittable long names/links, 512-byte block padding, and two 512-byte EOF zero blocks).
+pub fun Encode(entries: List[Entry]) -> List[U8] ! TarError {
+	let totalSize = try ValidateAndEstimateEncodedSize(entries)
+	let out = List[U8].WithCapacity(totalSize)
+	_ = try EncodeValidatedInto(entries, out, 0)
 	.Ok(out)
 }
 
 fun IsZeroBlock(buf: List[U8], baseOff: I64) -> Bool {
-	var i: I64 = 0
-	for i < BLOCK_SIZE {
-		if buf[baseOff + i] != 0 as U8 {
-			return false
-		}
-		i += 1
+	if baseOff < 0 || baseOff + BLOCK_SIZE > buf.Len() {
+		return false
 	}
-	true
+	let sl = buf.AsSlice()
+	fixed (sl) {
+		// SAFETY: `baseOff >= 0 && baseOff + BLOCK_SIZE <= buf.Len()` checked above; `sl` is pinned.
+		unsafe {
+			IsZeroBlockPtr(sl.AsPtr() + baseOff)
+		}
+	}
 }
 
 fun ReadCStringField(buf: List[U8], baseOff: I64, offset: I64, maxLen: I64) -> String {
@@ -88,112 +186,63 @@ fun ReadCStringField(buf: List[U8], baseOff: I64, offset: I64, maxLen: I64) -> S
 		return ""
 	}
 	let start = baseOff + offset
-	if buf[start] == 0 as U8 {
+	if start < 0 || start + maxLen > buf.Len() {
 		return ""
 	}
-	var n: I64 = 1
-	for n < maxLen {
-		if buf[start + n] == 0 as U8 {
-			break
+	let sl = buf.AsSlice()
+	var n: I64 = 0
+	fixed (sl) {
+		// SAFETY: `start >= 0 && start + maxLen <= buf.Len()` checked above; `sl` is pinned.
+		unsafe {
+			n = ScanNulPtr(sl.AsPtr() + start, maxLen)
 		}
-		n += 1
 	}
-	String.FromBytes(buf[start..start + n])
+	if n == 0 {
+		return ""
+	}
+	String.FromBytes(sl[start..start + n])
 }
 
 fun ParseNumericField(buf: List[U8], baseOff: I64, offset: I64, width: I64, requireDigit: Bool) -> I64 ! TarError {
-	let b0 = buf[baseOff + offset]
-	if (b0 & (0x80 as U8)) != 0 as U8 {
-		if (b0 & (0x40 as U8)) != 0 as U8 {
-			return .Err(TarError.New(.InvalidHeader, "tar: negative base-256 header field"))
-		}
-		var acc: U64 = (b0 & (0x7f as U8)) as U64
-		var i: I64 = 1
-		for i < width {
-			if (acc >> (55 as U64)) != 0 as U64 {
-				return .Err(TarError.New(.InvalidHeader, "tar: base-256 header field overflow"))
-			}
-			acc = (acc << (8 as U64)) | (buf[baseOff + offset + i] as U64)
-			i += 1
-		}
-		return .Ok(acc as I64)
+	if baseOff < 0 || offset < 0 || width <= 0 || baseOff + offset + width > buf.Len() {
+		return .Err(TarError.New(.InvalidHeader, "tar: numeric field out of bounds"))
 	}
-
-	var end = width
-	var i: I64 = 0
-	for i < width {
-		if buf[baseOff + offset + i] == 0 as U8 {
-			end = i
-			break
+	let sl = buf.AsSlice()
+	fixed (sl) {
+		// SAFETY: bounds checked above and `sl` is pinned by `fixed`.
+		unsafe {
+			ParseNumericFieldPtr(sl.AsPtr() + baseOff, offset, width, requireDigit)
 		}
-		i += 1
 	}
-
-	// Classic USTAR numeric fields may carry leading/trailing ASCII spaces plus NUL padding.
-	// Trim them explicitly before validating octal digits (never rely on implicit Parse trimming).
-	var start: I64 = 0
-	for start < end && buf[baseOff + offset + start] == b' ' {
-		start += 1
-	}
-	for end > start && buf[baseOff + offset + end - 1] == b' ' {
-		end -= 1
-	}
-
-	if start == end {
-		if requireDigit {
-			return .Err(TarError.New(.InvalidChecksum, "tar: empty octal header checksum"))
-		}
-		return .Ok(0)
-	}
-
-	var acc: I64 = 0
-	i = start
-	for i < end {
-		let b = buf[baseOff + offset + i]
-		if b < b'0' || b > b'7' {
-			return .Err(TarError.New(.InvalidHeader, "tar: invalid octal digit in header"))
-		}
-		if acc > MAX_OCTAL_ACC {
-			return .Err(TarError.New(.InvalidHeader, "tar: octal header field overflow"))
-		}
-		acc = (acc << 3) | ((b - b'0') as I64)
-		i += 1
-	}
-	.Ok(acc)
 }
 
 fun VerifyHeaderChecksum(buf: List[U8], baseOff: I64) -> Unit ! TarError {
-	let expected = try ParseNumericField(buf, baseOff, HDR_CHKSUM_OFF, HDR_CHKSUM_LEN, true)
-	var unsignedSum: I64 = 0
-	var signedSum: I64 = 0
-	var i: I64 = 0
-	for i < BLOCK_SIZE {
-		if i >= HDR_CHKSUM_OFF && i < HDR_CHKSUM_OFF + HDR_CHKSUM_LEN {
-			unsignedSum += 32
-			signedSum += 32
-		} else {
-			let u = buf[baseOff + i] as I64
-			unsignedSum += u
-			let s = if u >= 128 { u - 256 } else { u }
-			signedSum += s
+	if baseOff < 0 || baseOff + BLOCK_SIZE > buf.Len() {
+		return .Err(TarError.New(.Truncated, "tar: truncated header block"))
+	}
+	let sl = buf.AsSlice()
+	fixed (sl) {
+		// SAFETY: `baseOff >= 0 && baseOff + BLOCK_SIZE <= buf.Len()` checked above; `sl` is pinned.
+		unsafe {
+			VerifyHeaderChecksumPtr(sl.AsPtr() + baseOff)
 		}
-		i += 1
 	}
-	let signedMasked = signedSum & 0o777777
-	let ok = expected == unsignedSum || expected == signedSum || (signedSum < 0 && expected == signedMasked)
-	if !ok {
-		return .Err(TarError.New(.InvalidChecksum, "tar: header checksum mismatch"))
-	}
-	.Ok(.())
 }
 
 fun IsPosixUstarMagic(buf: List[U8], baseOff: I64) -> Bool {
-	buf[baseOff + HDR_MAGIC_OFF] == b'u' && buf[baseOff + HDR_MAGIC_OFF + 1] == b's' &&
-		buf[baseOff + HDR_MAGIC_OFF + 2] == b't' && buf[baseOff + HDR_MAGIC_OFF + 3] == b'a' &&
-		buf[baseOff + HDR_MAGIC_OFF + 4] == b'r' && buf[baseOff + HDR_MAGIC_OFF + 5] == 0 as U8
+	if baseOff < 0 || baseOff + BLOCK_SIZE > buf.Len() {
+		return false
+	}
+	let sl = buf.AsSlice()
+	fixed (sl) {
+		// SAFETY: `baseOff >= 0 && baseOff + BLOCK_SIZE <= buf.Len()` checked above; `sl` is pinned.
+		unsafe {
+			IsPosixUstarMagicPtr(sl.AsPtr() + baseOff)
+		}
+	}
 }
 
-fun TrimTrailingNulsRangeToString(bytes: List[U8], start: I64, len: I64) -> String {
+fun TrimTrailingNulsSliceToString(bytes: Slice[U8], start: I64, len: I64) -> String {
 	var end = start + len
 	for end > start && bytes[end - 1] == 0 as U8 {
 		end -= 1
@@ -204,7 +253,11 @@ fun TrimTrailingNulsRangeToString(bytes: List[U8], start: I64, len: I64) -> Stri
 	String.FromBytes(bytes[start..end])
 }
 
-fun ParsePaxRecords(data: List[U8], baseOff: I64, len: I64) -> Map[String, String] ! TarError {
+fun TrimTrailingNulsRangeToString(bytes: List[U8], start: I64, len: I64) -> String {
+	TrimTrailingNulsSliceToString(bytes.AsSlice(), start, len)
+}
+
+fun ParsePaxRecordsSlice(data: Slice[U8], baseOff: I64, len: I64) -> Map[String, String] ! TarError {
 	let attrs: Map[String, String] = [:]
 	var pos: I64 = 0
 	for pos < len {
@@ -261,6 +314,10 @@ fun ParsePaxRecords(data: List[U8], baseOff: I64, len: I64) -> Map[String, Strin
 		pos = recEnd
 	}
 	.Ok(attrs)
+}
+
+fun ParsePaxRecords(data: List[U8], baseOff: I64, len: I64) -> Map[String, String] ! TarError {
+	ParsePaxRecordsSlice(data.AsSlice(), baseOff, len)
 }
 
 fun ParsePaxUnsignedInt(raw: String) -> ?I64 {

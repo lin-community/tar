@@ -1404,3 +1404,234 @@ fun TestAdversarialLstatSymlinkGuardOnExtraction(t: ^testing.Test) {
 	}
 	t.Assert(!fs.Exists(outside + "/via_link.txt"), "symlink destination must never receive extracted files")
 }
+
+@Test
+fun TestEncodeIntoPrefixAndErrorRollback(t: ^testing.Test) {
+	let entries: List[Entry] = [
+		Entry.Dir("pkg"),
+		Entry{
+			path: "pkg/hello.txt"
+			kind: .Regular
+			mode: 0o644
+			uid: 1000
+			gid: 1000
+			mtime: 1700000123
+			uname: "alice"
+			gname: "staff"
+			data: StringToBytes("hello zero-alloc tar!")
+		},
+		Entry.Symlink("pkg/latest.txt", "hello.txt"),
+	]
+	let baseline = MustEncode(t, entries)
+
+	let dst: List[U8] = [b'P', b'R', b'E', b':']
+	let written = match EncodeInto(entries, dst) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("EncodeInto failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(written, baseline.Len())
+	t.Equal(dst.Len(), 4 + baseline.Len())
+	t.Equal(String.FromBytes(dst.AsSlice()[0..4]), "PRE:")
+	t.Assert(dst.AsSlice()[4..dst.Len()] == baseline.AsSlice(), "EncodeInto bytes must match Encode byte-for-byte")
+
+	// Error rollback must preserve existing prefix bytes even if a later entry fails during header encoding.
+	let badNulUname = Entry{
+		path: "pkg/ok2.txt"
+		kind: .Regular
+		mode: 0o644
+		uname: "bad" + String.FromBytes([0u8]) + "user"
+		data: StringToBytes("data")
+	}
+	let prefixOnly: List[U8] = [b'K', b'E', b'E', b'P']
+	match EncodeInto([Entry.File("pkg/first.txt", "first"), badNulUname], prefixOnly) {
+		.Ok(_) => t.Fail("expected InvalidInput on NUL byte in uname")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.InvalidInput)
+	}
+	t.Equal(prefixOnly.Len(), 4)
+	t.Equal(String.FromBytes(prefixOnly.AsSlice()), "KEEP")
+
+	// Long NUL-containing path (> 16 bytes, exercises SIMD NUL check).
+	let longPathNul = "a/long/directory/name/" + String.FromBytes([0u8]) + "/file.txt"
+	match EncodeInto([Entry.File(longPathNul, "x")], prefixOnly) {
+		.Ok(_) => t.Fail("expected InvalidInput on NUL byte in long path")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.InvalidInput)
+	}
+	t.Equal(prefixOnly.Len(), 4)
+}
+
+@Test
+fun TestDecodeSliceAndTarSliceReaderZeroCopy(t: ^testing.Test) {
+	let longPath = RepeatChar(b'a', 120) + "/" + RepeatChar(b'b', 150) + ".txt"
+	let entries: List[Entry] = [
+		Entry.Dir("app"),
+		Entry{
+			path: "app/one.txt"
+			kind: .Regular
+			mode: 0o640
+			uid: 501
+			gid: 20
+			mtime: 1700000001
+			uname: "builder"
+			gname: "staff"
+			data: StringToBytes("payload-one")
+		},
+		Entry{
+			path: "app/two.txt"
+			kind: .Regular
+			mode: 0o644
+			uid: 501
+			gid: 20
+			mtime: 1700000002
+			uname: "builder"
+			gname: "staff"
+			data: StringToBytes("payload-two-longer")
+		},
+		Entry.File(longPath, "gnu-long-path-content"),
+		Entry.Symlink("app/link.txt", "one.txt"),
+	]
+	let archive = MustEncode(t, entries)
+
+	// Slice starting at an unaligned offset (+1) to verify unaligned SWAR/SIMD reads.
+	let padded = List[U8].WithCapacity(archive.Len() + 3)
+	padded.Push(0xffu8)
+	padded.AppendSlice(archive.AsSlice())
+	padded.Push(0xeeu8)
+	let unalignedSlice = padded.AsSlice()[1..1 + archive.Len()]
+
+	let decodedSlice = match DecodeSlice(unalignedSlice) {
+		.Ok(es) => es
+		.Err(e) => {
+			t.Fail("DecodeSlice failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(decodedSlice.Len(), entries.Len())
+	t.Equal(decodedSlice[1].uname, "builder")
+	t.Equal(decodedSlice[2].uname, "builder")
+	t.Equal(decodedSlice[2].gname, "staff")
+	t.Equal(decodedSlice[3].path, longPath)
+	t.Equal(decodedSlice[3].Text(), "gnu-long-path-content")
+
+	// Zero-copy TarSliceReader streaming check.
+	var rd = TarSliceReader.New(unalignedSlice)
+	t.Assert(!rd.Done(), "non-empty archive should not start done")
+	var idx: I64 = 0
+	for true {
+		match rd.Next() {
+			.Ok(.Some(view)) => {
+				t.Equal(view.path, entries[idx].path)
+				t.Equal(view.kind, entries[idx].kind)
+				t.Equal(view.Size(), entries[idx].Size())
+				t.Equal(view.Text(), entries[idx].Text())
+				let owned = view.ToEntry()
+				t.Equal(owned.path, entries[idx].path)
+				t.Assert(EqualBytes(owned.data, entries[idx].data), "ToEntry payload mismatch")
+				idx += 1
+			}
+			.Ok(.None) => break
+			.Err(e) => {
+				t.Fail("TarSliceReader.Next failed: " + e.ToString())
+				return
+			}
+		}
+	}
+	t.Equal(idx, entries.Len())
+	t.Assert(rd.Done(), "reader should report Done() at EOF")
+	t.Equal(rd.EntriesRead(), entries.Len())
+	t.Equal(rd.TotalPayloadBytes(), 11 + 18 + 21)
+
+	// Bounded TarSliceReader & DecodeSliceWithLimits enforcement.
+	match TarSliceReader.WithLimits(unalignedSlice, -1, 1024, 1024) {
+		.Ok(_) => t.Fail("expected InvalidInput on negative limit")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.InvalidInput)
+	}
+	match DecodeSliceWithLimits(unalignedSlice, 2, 1024, 1024) {
+		.Ok(_) => t.Fail("expected LimitExceeded on maxEntries")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.LimitExceeded)
+	}
+	match DecodeSliceWithLimits(unalignedSlice, 16, 15, 1024) {
+		.Ok(_) => t.Fail("expected LimitExceeded on maxEntryBytes")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.LimitExceeded)
+	}
+	match DecodeSliceWithLimits(unalignedSlice, 16, 1024, 25) {
+		.Ok(_) => t.Fail("expected LimitExceeded on maxTotalBytes")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.LimitExceeded)
+	}
+
+	// Empty slice reader.
+	var emptyRd = TarSliceReader.New(unalignedSlice[0..0])
+	t.Assert(emptyRd.Done(), "empty archive should be Done()")
+	match emptyRd.Next() {
+		.Ok(.None) => {}
+		_ => t.Fail("empty TarSliceReader should return .Ok(.None)")
+	}
+}
+
+@Test
+fun TestSimdZeroBlockAndHighBitSignedChecksumBoundaries(t: ^testing.Test) {
+	// Zero-block boundary positions across 64-byte SIMD lanes (0, 15, 16, 63, 64, 511).
+	let blk = NewZeroBlock()
+	t.Assert(IsZeroBlock(blk, 0), "all-zero block must be detected")
+	let probePositions: List[I64] = [0, 1, 15, 16, 63, 64, 255, 511]
+	for pos in probePositions {
+		blk.Set(pos, 1u8)
+		t.Assert(!IsZeroBlock(blk, 0), "non-zero byte at ${pos} must break zero block")
+		blk.Set(pos, 0u8)
+	}
+	t.Assert(IsZeroBlock(blk, 0), "restored zero block must pass")
+
+	// Legacy signed-byte checksum with high-bit (>= 0x80) bytes in filename.
+	let hdr = NewZeroBlock()
+	hdr.Set(0, 0xc3u8)
+	hdr.Set(1, 0xa9u8)
+	hdr.Set(2, b'.')
+	hdr.Set(3, b't')
+	hdr.Set(4, b'x')
+	hdr.Set(5, b't')
+	_ = WriteNumericField(hdr, HDR_MODE_OFF, HDR_MODE_LEN, 0o644)
+	_ = WriteNumericField(hdr, HDR_UID_OFF, HDR_UID_LEN, 0)
+	_ = WriteNumericField(hdr, HDR_GID_OFF, HDR_GID_LEN, 0)
+	_ = WriteNumericField(hdr, HDR_SIZE_OFF, HDR_SIZE_LEN, 0)
+	_ = WriteNumericField(hdr, HDR_MTIME_OFF, HDR_MTIME_LEN, 0)
+	hdr.Set(HDR_TYPEFLAG_OFF, b'0')
+	WriteStringField(hdr, HDR_MAGIC_OFF, HDR_MAGIC_LEN, "ustar")
+	hdr.Set(HDR_VERSION_OFF, b'0')
+	hdr.Set(HDR_VERSION_OFF + 1, b'0')
+	var signedSum: I64 = 0
+	var i: I64 = 0
+	for i < BLOCK_SIZE {
+		if i >= HDR_CHKSUM_OFF && i < HDR_CHKSUM_OFF + HDR_CHKSUM_LEN {
+			signedSum += 32
+		} else {
+			let u = hdr[i] as I64
+			signedSum += if u >= 128 { u - 256 } else { u }
+		}
+		i += 1
+	}
+	var rem = signedSum & 0o777777
+	var idx: I64 = 5
+	for idx >= 0 {
+		hdr.Set(HDR_CHKSUM_OFF + idx, (b'0' as I64 + (rem & 7)) as U8)
+		rem = rem >> 3
+		idx -= 1
+	}
+	hdr.Set(HDR_CHKSUM_OFF + 6, 0u8)
+	hdr.Set(HDR_CHKSUM_OFF + 7, b' ')
+	let legacyArchive: List[U8] = []
+	AppendBlock(legacyArchive, hdr)
+	AppendBlock(legacyArchive, blk)
+	AppendBlock(legacyArchive, blk)
+	let decoded = MustDecode(t, legacyArchive)
+	t.Equal(decoded.Len(), 1)
+	t.Equal(decoded[0].path, "é.txt")
+
+	// Corrupt one byte -> must fail closed with InvalidChecksum even with high bits present.
+	legacyArchive.Set(2, b'_')
+	match Decode(legacyArchive) {
+		.Ok(_) => t.Fail("corrupted high-bit header must fail checksum")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.InvalidChecksum)
+	}
+}

@@ -1,6 +1,478 @@
+/// Streaming zero-copy tar archive reader over a borrowed `Slice[U8]`.
+/// Yields `TarSliceEntry` values whose `data` slice borrows directly from `archive` without copying file payloads.
+pub struct TarSliceReader {
+	archive: Slice[U8]
+	off: I64 = 0
+	done: Bool = false
+	enforceLimits: Bool = false
+	maxEntries: I64 = 0
+	maxEntryBytes: I64 = 0
+	maxTotalBytes: I64 = 0
+	entriesRead: I64 = 0
+	totalPayloadBytes: I64 = 0
+	globalPax: ?Map[String, String] = .None
+	hasGlobalPax: Bool = false
+	nextPax: ?Map[String, String] = .None
+	hasNextPax: Bool = false
+	nextGnuPath: ?String = .None
+	nextGnuLink: ?String = .None
+	lastUname: String = ""
+	lastGname: String = ""
+}
+
+def TarSliceReader {
+	/// Creates a zero-copy streaming tar reader over `archive`.
+	pub fun New(archive: Slice[U8]) -> TarSliceReader {
+		TarSliceReader{ archive: archive; done: archive.Len() == 0 }
+	}
+
+	/// Creates a bounded zero-copy streaming tar reader enforcing entry count, per-entry payload byte,
+	/// and total payload byte limits.
+	pub fun WithLimits(
+		archive: Slice[U8],
+		maxEntries: I64,
+		maxEntryBytes: I64,
+		maxTotalBytes: I64,
+	) -> TarSliceReader ! TarError {
+		if maxEntries < 0 || maxEntryBytes < 0 || maxTotalBytes < 0 {
+			return .Err(TarError.New(.InvalidInput, "tar: decode limits cannot be negative"))
+		}
+		.Ok(TarSliceReader{
+			archive: archive
+			done: archive.Len() == 0
+			enforceLimits: true
+			maxEntries: maxEntries
+			maxEntryBytes: maxEntryBytes
+			maxTotalBytes: maxTotalBytes
+		})
+	}
+
+	/// Returns `true` when the reader has reached the end of the archive.
+	pub fun Done(self) -> Bool {
+		self.done
+	}
+
+	/// Returns the number of archive entries decoded so far.
+	pub fun EntriesRead(self) -> I64 {
+		self.entriesRead
+	}
+
+	/// Returns the total regular-file payload bytes decoded so far.
+	pub fun TotalPayloadBytes(self) -> I64 {
+		self.totalPayloadBytes
+	}
+
+	/// Advances to the next archive entry, returning `.Ok(.None)` at end-of-archive.
+	pub fun Next(var self) -> ?TarSliceEntry ! TarError {
+		if self.done {
+			return .Ok(.None)
+		}
+		let totalLen = self.archive.Len()
+		for self.off < totalLen {
+			let hdrOff = self.off
+			if hdrOff + BLOCK_SIZE > totalLen {
+				return .Err(TarError.New(.Truncated, "tar: truncated header block"))
+			}
+
+			var isZero = false
+			var nextBlockZero = false
+			var hasSecondBlock = false
+			var mode: I64 = 0
+			var hdrUid: I64 = 0
+			var hdrGid: I64 = 0
+			var hdrSize: I64 = 0
+			var hdrMtime: I64 = 0
+			var typeFlag: U8 = 0u8
+			var nameLen: I64 = 0
+			var linkLen: I64 = 0
+			var unameLen: I64 = 0
+			var gnameLen: I64 = 0
+			var prefixLen: I64 = 0
+			var isUstar = false
+
+			let sl = self.archive
+			fixed (sl) {
+				// SAFETY: `hdrOff >= 0 && hdrOff + BLOCK_SIZE <= totalLen` checked above; `sl` is pinned by `fixed`.
+				unsafe {
+					let hp = sl.AsPtr() + hdrOff
+					isZero = IsZeroBlockPtr(hp)
+					if isZero {
+						if hdrOff + BLOCK_SIZE * 2 <= totalLen {
+							hasSecondBlock = true
+							nextBlockZero = IsZeroBlockPtr(hp + BLOCK_SIZE)
+						}
+					} else {
+						try VerifyHeaderChecksumPtr(hp)
+						mode = try ParseNumericFieldPtr(hp, HDR_MODE_OFF, HDR_MODE_LEN, false)
+						hdrUid = try ParseNumericFieldPtr(hp, HDR_UID_OFF, HDR_UID_LEN, false)
+						hdrGid = try ParseNumericFieldPtr(hp, HDR_GID_OFF, HDR_GID_LEN, false)
+						hdrSize = try ParseNumericFieldPtr(hp, HDR_SIZE_OFF, HDR_SIZE_LEN, false)
+						hdrMtime = try ParseNumericFieldPtr(hp, HDR_MTIME_OFF, HDR_MTIME_LEN, false)
+						typeFlag = *(hp + HDR_TYPEFLAG_OFF)
+						nameLen = ScanNulPtr(hp + HDR_NAME_OFF, HDR_NAME_LEN)
+						linkLen = ScanNulPtr(hp + HDR_LINKNAME_OFF, HDR_LINKNAME_LEN)
+						unameLen = ScanNulPtr(hp + HDR_UNAME_OFF, HDR_UNAME_LEN)
+						gnameLen = ScanNulPtr(hp + HDR_GNAME_OFF, HDR_GNAME_LEN)
+						isUstar = IsPosixUstarMagicPtr(hp)
+						if isUstar {
+							prefixLen = ScanNulPtr(hp + HDR_PREFIX_OFF, HDR_PREFIX_LEN)
+						}
+					}
+				}
+			}
+
+			if isZero {
+				if self.hasNextPax || self.nextGnuPath != .None || self.nextGnuLink != .None {
+					return .Err(TarError.New(.Truncated, "tar: unexpected EOF zero block after extended header"))
+				}
+				if hasSecondBlock {
+					if nextBlockZero {
+						self.done = true
+						return .Ok(.None)
+					}
+					return .Err(TarError.New(.InvalidHeader, "tar: invalid lone zero block before non-zero data"))
+				}
+				if hdrOff + BLOCK_SIZE == totalLen {
+					self.done = true
+					return .Ok(.None)
+				}
+				return .Err(TarError.New(.Truncated, "tar: truncated trailing zero block"))
+			}
+
+			var uid = hdrUid
+			var gid = hdrGid
+			var size = hdrSize
+			var mtime = hdrMtime
+
+			let isMetaHeader = typeFlag == b'L' || typeFlag == b'K' || typeFlag == b'x' || typeFlag == b'X' ||
+				typeFlag == b'g'
+			if !isMetaHeader {
+				if self.hasGlobalPax {
+					if let .Some(gpMap) = self.globalPax {
+						if let .Some(gSizeStr) = gpMap.Get("size") {
+							if gSizeStr.Len() > 0 {
+								if let .Some(v) = ParsePaxUnsignedInt(gSizeStr) {
+									size = v
+								} else {
+									return .Err(TarError.New(.InvalidHeader, "tar: invalid global PAX size value"))
+								}
+							}
+						}
+					}
+				}
+				if self.hasNextPax {
+					if let .Some(npMap) = self.nextPax {
+						if let .Some(pSizeStr) = npMap.Get("size") {
+							if pSizeStr.Len() == 0 {
+								size = hdrSize
+							} else {
+								if let .Some(v) = ParsePaxUnsignedInt(pSizeStr) {
+									size = v
+								} else {
+									return .Err(TarError.New(.InvalidHeader, "tar: invalid PAX size value"))
+								}
+							}
+						}
+					}
+				}
+			}
+
+			if size < 0 {
+				return .Err(TarError.New(.InvalidHeader, "tar: negative entry size"))
+			}
+			let dataStart = hdrOff + BLOCK_SIZE
+			if size > totalLen - dataStart {
+				return .Err(TarError.New(.Truncated, "tar: truncated entry payload"))
+			}
+			let paddedSize = try PaddedBlockSize(size)
+			if paddedSize > totalLen - dataStart {
+				return .Err(TarError.New(.Truncated, "tar: truncated entry block padding"))
+			}
+
+			self.off = dataStart + paddedSize
+
+			if isMetaHeader {
+				if typeFlag == b'L' {
+					self.nextGnuPath = .Some(TrimTrailingNulsSliceToString(sl, dataStart, size))
+					continue
+				}
+				if typeFlag == b'K' {
+					self.nextGnuLink = .Some(TrimTrailingNulsSliceToString(sl, dataStart, size))
+					continue
+				}
+				if typeFlag == b'x' || typeFlag == b'X' {
+					let parsed = try ParsePaxRecordsSlice(sl, dataStart, size)
+					let npMap = match self.nextPax {
+						.Some(m) => m
+						.None => {
+							let m: Map[String, String] = [:]
+							self.nextPax = .Some(m)
+							m
+						}
+					}
+					for k in parsed.Keys() {
+						if let .Some(v) = parsed.Get(k) {
+							if k == "size" {
+								try ValidatePaxSizeValue(v)
+							}
+							npMap.Set(k, v)
+						}
+					}
+					self.hasNextPax = true
+					continue
+				}
+				// typeFlag == b'g'
+				let parsed = try ParsePaxRecordsSlice(sl, dataStart, size)
+				let gpMap = match self.globalPax {
+					.Some(m) => m
+					.None => {
+						let m: Map[String, String] = [:]
+						self.globalPax = .Some(m)
+						m
+					}
+				}
+				for k in parsed.Keys() {
+					if let .Some(v) = parsed.Get(k) {
+						if k == "size" {
+							try ValidatePaxSizeValue(v)
+						}
+						if v.Len() == 0 {
+							_ = gpMap.Delete(k)
+						} else {
+							gpMap.Set(k, v)
+						}
+					}
+				}
+				self.hasGlobalPax = gpMap.Len() > 0
+				continue
+			}
+
+			let rawName = if nameLen > 0 {
+				String.FromBytes(sl[hdrOff + HDR_NAME_OFF..hdrOff + HDR_NAME_OFF + nameLen])
+			} else {
+				""
+			}
+			let hdrLinkname = if linkLen > 0 {
+				String.FromBytes(sl[hdrOff + HDR_LINKNAME_OFF..hdrOff + HDR_LINKNAME_OFF + linkLen])
+			} else {
+				""
+			}
+			let hdrUname = if unameLen == 0 {
+				""
+			} else if unameLen == self.lastUname.Len() &&
+					sl[hdrOff + HDR_UNAME_OFF..hdrOff + HDR_UNAME_OFF + unameLen] == self.lastUname.Bytes() {
+				self.lastUname
+			} else {
+				let u = String.FromBytes(sl[hdrOff + HDR_UNAME_OFF..hdrOff + HDR_UNAME_OFF + unameLen])
+				self.lastUname = u
+				u
+			}
+			let hdrGname = if gnameLen == 0 {
+				""
+			} else if gnameLen == self.lastGname.Len() &&
+					sl[hdrOff + HDR_GNAME_OFF..hdrOff + HDR_GNAME_OFF + gnameLen] == self.lastGname.Bytes() {
+				self.lastGname
+			} else {
+				let g = String.FromBytes(sl[hdrOff + HDR_GNAME_OFF..hdrOff + HDR_GNAME_OFF + gnameLen])
+				self.lastGname = g
+				g
+			}
+
+			var linkname = hdrLinkname
+			var uname = hdrUname
+			var gname = hdrGname
+
+			var ustarPath = rawName
+			if isUstar && prefixLen > 0 {
+				let prefix = String.FromBytes(sl[hdrOff + HDR_PREFIX_OFF..hdrOff + HDR_PREFIX_OFF + prefixLen])
+				ustarPath = if rawName.Len() > 0 {
+					prefix + "/" + rawName
+				} else {
+					prefix
+				}
+			}
+			var resolvedPath = ustarPath
+
+			// Apply metadata overrides: global PAX < GNU L/K < per-entry PAX
+			if self.hasGlobalPax {
+				if let .Some(gpMap) = self.globalPax {
+					if let .Some(gp) = gpMap.Get("path") {
+						resolvedPath = gp
+					}
+					if let .Some(gl) = gpMap.Get("linkpath") {
+						linkname = gl
+					}
+					if let .Some(gu) = gpMap.Get("uname") {
+						uname = gu
+					}
+					if let .Some(gg) = gpMap.Get("gname") {
+						gname = gg
+					}
+					if let .Some(gUidStr) = gpMap.Get("uid") {
+						if let .Some(v) = ParsePaxUnsignedInt(gUidStr) {
+							uid = v
+						}
+					}
+					if let .Some(gGidStr) = gpMap.Get("gid") {
+						if let .Some(v) = ParsePaxUnsignedInt(gGidStr) {
+							gid = v
+						}
+					}
+					if let .Some(gMtimeStr) = gpMap.Get("mtime") {
+						if let .Some(v) = ParsePaxInt(gMtimeStr) {
+							mtime = v
+						}
+					}
+				}
+			}
+
+			if let .Some(gnuP) = self.nextGnuPath {
+				resolvedPath = gnuP
+				self.nextGnuPath = .None
+			}
+			if let .Some(gnuL) = self.nextGnuLink {
+				linkname = gnuL
+				self.nextGnuLink = .None
+			}
+
+			if self.hasNextPax {
+				if let .Some(npMap) = self.nextPax {
+					if let .Some(pp) = npMap.Get("path") {
+						resolvedPath = if pp.Len() > 0 { pp } else { ustarPath }
+					}
+					if let .Some(pl) = npMap.Get("linkpath") {
+						linkname = if pl.Len() > 0 { pl } else { hdrLinkname }
+					}
+					if let .Some(pu) = npMap.Get("uname") {
+						uname = if pu.Len() > 0 { pu } else { hdrUname }
+					}
+					if let .Some(pg) = npMap.Get("gname") {
+						gname = if pg.Len() > 0 { pg } else { hdrGname }
+					}
+					if let .Some(pUidStr) = npMap.Get("uid") {
+						if pUidStr.Len() == 0 {
+							uid = hdrUid
+						} else {
+							if let .Some(v) = ParsePaxUnsignedInt(pUidStr) {
+								uid = v
+							}
+						}
+					}
+					if let .Some(pGidStr) = npMap.Get("gid") {
+						if pGidStr.Len() == 0 {
+							gid = hdrGid
+						} else {
+							if let .Some(v) = ParsePaxUnsignedInt(pGidStr) {
+								gid = v
+							}
+						}
+					}
+					if let .Some(pMtimeStr) = npMap.Get("mtime") {
+						if pMtimeStr.Len() == 0 {
+							mtime = hdrMtime
+						} else {
+							if let .Some(v) = ParsePaxInt(pMtimeStr) {
+								mtime = v
+							}
+						}
+					}
+					npMap.Clear()
+				}
+				self.hasNextPax = false
+			}
+
+			if resolvedPath.Len() == 0 {
+				return .Err(TarError.New(.InvalidHeader, "tar: decoded entry has empty path"))
+			}
+
+			var kind: EntryKind = .Regular
+			if typeFlag == b'0' || typeFlag == b'7' {
+				kind = .Regular
+			} else if typeFlag == 0 as U8 {
+				if size == 0 && resolvedPath.EndsWith("/") {
+					kind = .Directory
+				} else {
+					kind = .Regular
+				}
+			} else if typeFlag == b'5' {
+				kind = .Directory
+			} else if typeFlag == b'2' {
+				kind = .Symlink
+			} else {
+				return .Err(TarError.New(.InvalidHeader, "tar: unsupported entry typeflag: ${typeFlag as I64}"))
+			}
+
+			if self.enforceLimits {
+				if self.entriesRead >= self.maxEntries {
+					return .Err(TarError.New(.LimitExceeded, "tar: entry count exceeds configured limit"))
+				}
+				if kind == .Regular {
+					if size > self.maxEntryBytes {
+						return .Err(TarError.New(
+							.LimitExceeded,
+							"tar: entry payload exceeds configured maxEntryBytes: " + resolvedPath,
+						))
+					}
+					if self.maxTotalBytes - self.totalPayloadBytes < size {
+						return .Err(TarError.New(.LimitExceeded, "tar: archive payload exceeds configured maxTotalBytes"))
+					}
+				}
+			}
+
+			self.entriesRead += 1
+			if kind == .Regular {
+				self.totalPayloadBytes += size
+			}
+
+			let dataView = if kind == .Regular && size > 0 {
+				sl[dataStart..dataStart + size]
+			} else {
+				sl[0..0]
+			}
+			return .Ok(.Some(TarSliceEntry{
+				path: resolvedPath
+				kind: kind
+				mode: mode
+				uid: uid
+				gid: gid
+				mtime: mtime
+				uname: uname
+				gname: gname
+				linkname: linkname
+				data: dataView
+			}))
+		}
+
+		if self.hasNextPax || self.nextGnuPath != .None || self.nextGnuLink != .None {
+			return .Err(TarError.New(.Truncated, "tar: unexpected EOF after extended header"))
+		}
+		self.done = true
+		.Ok(.None)
+	}
+}
+
+/// Decodes a tar archive byte slice into owned `Entry` values (supporting POSIX `ustar` `prefix`, GNU `'L'`/`'K'` long names/links, PAX `'x'`/`'g'` extended headers, and both unsigned and legacy signed header checksums).
+pub fun DecodeSlice(archiveBytes: Slice[U8]) -> List[Entry] ! TarError {
+	DecodeSliceInternal(archiveBytes, false, 0, 0, 0)
+}
+
+/// Decodes a tar archive byte slice enforcing strict entry count, per-entry payload byte,
+/// and total archive payload byte limits before allocating entry payloads.
+pub fun DecodeSliceWithLimits(
+	archiveBytes: Slice[U8],
+	maxEntries: I64,
+	maxEntryBytes: I64,
+	maxTotalBytes: I64,
+) -> List[Entry] ! TarError {
+	if maxEntries < 0 || maxEntryBytes < 0 || maxTotalBytes < 0 {
+		return .Err(TarError.New(.InvalidInput, "tar: decode limits cannot be negative"))
+	}
+	DecodeSliceInternal(archiveBytes, true, maxEntries, maxEntryBytes, maxTotalBytes)
+}
+
 /// Decodes a tar archive byte stream into a list of `Entry` values (supporting POSIX `ustar` `prefix`, GNU `'L'`/`'K'` long names/links, PAX `'x'`/`'g'` extended headers, and both unsigned and legacy signed header checksums).
 pub fun Decode(archiveBytes: List[U8]) -> List[Entry] ! TarError {
-	DecodeInternal(archiveBytes, false, 0, 0, 0)
+	DecodeSliceInternal(archiveBytes.AsSlice(), false, 0, 0, 0)
 }
 
 /// Decodes a tar archive byte stream enforcing strict entry count, per-entry payload byte,
@@ -14,303 +486,41 @@ pub fun DecodeWithLimits(
 	if maxEntries < 0 || maxEntryBytes < 0 || maxTotalBytes < 0 {
 		return .Err(TarError.New(.InvalidInput, "tar: decode limits cannot be negative"))
 	}
-	DecodeInternal(archiveBytes, true, maxEntries, maxEntryBytes, maxTotalBytes)
+	DecodeSliceInternal(archiveBytes.AsSlice(), true, maxEntries, maxEntryBytes, maxTotalBytes)
 }
 
-fun DecodeInternal(
-	archiveBytes: List[U8],
+fun DecodeSliceInternal(
+	archiveBytes: Slice[U8],
 	enforceLimits: Bool,
 	maxEntries: I64,
 	maxEntryBytes: I64,
 	maxTotalBytes: I64,
 ) -> List[Entry] ! TarError {
-	let entries: List[Entry] = []
 	if archiveBytes.Len() == 0 {
-		return .Ok(entries)
+		let empty: List[Entry] = []
+		return .Ok(empty)
 	}
-
-	let globalPax: Map[String, String] = [:]
-	var nextPax: Map[String, String] = [:]
-	var hasNextPax = false
-	var nextGnuPath: ?String = .None
-	var nextGnuLink: ?String = .None
-	var totalPayloadBytes: I64 = 0
-
-	var off: I64 = 0
-	for off < archiveBytes.Len() {
-		if off + BLOCK_SIZE > archiveBytes.Len() {
-			return .Err(TarError.New(.Truncated, "tar: truncated header block"))
-		}
-
-		if IsZeroBlock(archiveBytes, off) {
-			if hasNextPax || nextGnuPath != .None || nextGnuLink != .None {
-				return .Err(TarError.New(.Truncated, "tar: unexpected EOF zero block after extended header"))
-			}
-			if off + BLOCK_SIZE * 2 <= archiveBytes.Len() {
-				if IsZeroBlock(archiveBytes, off + BLOCK_SIZE) {
-					return .Ok(entries)
-				}
-				return .Err(TarError.New(.InvalidHeader, "tar: invalid lone zero block before non-zero data"))
-			}
-			if off + BLOCK_SIZE == archiveBytes.Len() {
-				return .Ok(entries)
-			}
-			return .Err(TarError.New(.Truncated, "tar: truncated trailing zero block"))
-		}
-
-		try VerifyHeaderChecksum(archiveBytes, off)
-
-		let rawName = ReadCStringField(archiveBytes, off, HDR_NAME_OFF, HDR_NAME_LEN)
-		let mode = try ParseNumericField(archiveBytes, off, HDR_MODE_OFF, HDR_MODE_LEN, false)
-		let hdrUid = try ParseNumericField(archiveBytes, off, HDR_UID_OFF, HDR_UID_LEN, false)
-		let hdrGid = try ParseNumericField(archiveBytes, off, HDR_GID_OFF, HDR_GID_LEN, false)
-		let hdrSize = try ParseNumericField(archiveBytes, off, HDR_SIZE_OFF, HDR_SIZE_LEN, false)
-		let hdrMtime = try ParseNumericField(archiveBytes, off, HDR_MTIME_OFF, HDR_MTIME_LEN, false)
-		let typeFlag = archiveBytes[off + HDR_TYPEFLAG_OFF]
-		let hdrLinkname = ReadCStringField(archiveBytes, off, HDR_LINKNAME_OFF, HDR_LINKNAME_LEN)
-		let hdrUname = ReadCStringField(archiveBytes, off, HDR_UNAME_OFF, HDR_UNAME_LEN)
-		let hdrGname = ReadCStringField(archiveBytes, off, HDR_GNAME_OFF, HDR_GNAME_LEN)
-
-		var uid = hdrUid
-		var gid = hdrGid
-		var size = hdrSize
-		var mtime = hdrMtime
-		var linkname = hdrLinkname
-		var uname = hdrUname
-		var gname = hdrGname
-
-		let isMetaHeader = typeFlag == b'L' || typeFlag == b'K' || typeFlag == b'x' || typeFlag == b'X' ||
-			typeFlag == b'g'
-		if !isMetaHeader {
-			if let .Some(gSizeStr) = globalPax.Get("size") {
-				if gSizeStr.Len() > 0 {
-					if let .Some(v) = ParsePaxUnsignedInt(gSizeStr) {
-						size = v
-					} else {
-						return .Err(TarError.New(.InvalidHeader, "tar: invalid global PAX size value"))
-					}
-				}
-			}
-			if hasNextPax {
-				if let .Some(pSizeStr) = nextPax.Get("size") {
-					if pSizeStr.Len() == 0 {
-						size = hdrSize
-					} else {
-						if let .Some(v) = ParsePaxUnsignedInt(pSizeStr) {
-							size = v
-						} else {
-							return .Err(TarError.New(.InvalidHeader, "tar: invalid PAX size value"))
-						}
-					}
-				}
-			}
-		}
-
-		if size < 0 {
-			return .Err(TarError.New(.InvalidHeader, "tar: negative entry size"))
-		}
-		let dataStart = off + BLOCK_SIZE
-		if size > archiveBytes.Len() - dataStart {
-			return .Err(TarError.New(.Truncated, "tar: truncated entry payload"))
-		}
-		let paddedSize = try PaddedBlockSize(size)
-		if paddedSize > archiveBytes.Len() - dataStart {
-			return .Err(TarError.New(.Truncated, "tar: truncated entry block padding"))
-		}
-
-		off = dataStart + paddedSize
-
-		if typeFlag == b'L' {
-			nextGnuPath = .Some(TrimTrailingNulsRangeToString(archiveBytes, dataStart, size))
-			continue
-		}
-		if typeFlag == b'K' {
-			nextGnuLink = .Some(TrimTrailingNulsRangeToString(archiveBytes, dataStart, size))
-			continue
-		}
-		if typeFlag == b'x' || typeFlag == b'X' {
-			let parsed = try ParsePaxRecords(archiveBytes, dataStart, size)
-			for k in parsed.Keys() {
-				if let .Some(v) = parsed.Get(k) {
-					if k == "size" {
-						try ValidatePaxSizeValue(v)
-					}
-					nextPax.Set(k, v)
-				}
-			}
-			hasNextPax = true
-			continue
-		}
-		if typeFlag == b'g' {
-			let parsed = try ParsePaxRecords(archiveBytes, dataStart, size)
-			for k in parsed.Keys() {
-				if let .Some(v) = parsed.Get(k) {
-					if k == "size" {
-						try ValidatePaxSizeValue(v)
-					}
-					if v.Len() == 0 {
-						_ = globalPax.Delete(k)
-					} else {
-						globalPax.Set(k, v)
-					}
-				}
-			}
-			continue
-		}
-
-		var ustarPath = rawName
-		if IsPosixUstarMagic(archiveBytes, dataStart - BLOCK_SIZE) {
-			let prefix = ReadCStringField(archiveBytes, dataStart - BLOCK_SIZE, HDR_PREFIX_OFF, HDR_PREFIX_LEN)
-			if prefix.Len() > 0 {
-				ustarPath = if rawName.Len() > 0 {
-					prefix + "/" + rawName
-				} else {
-					prefix
-				}
-			}
-		}
-		var resolvedPath = ustarPath
-
-		// Apply metadata overrides: global PAX < GNU L/K < per-entry PAX
-		if let .Some(gp) = globalPax.Get("path") {
-			resolvedPath = gp
-		}
-		if let .Some(gl) = globalPax.Get("linkpath") {
-			linkname = gl
-		}
-		if let .Some(gu) = globalPax.Get("uname") {
-			uname = gu
-		}
-		if let .Some(gg) = globalPax.Get("gname") {
-			gname = gg
-		}
-		if let .Some(gUidStr) = globalPax.Get("uid") {
-			if let .Some(v) = ParsePaxUnsignedInt(gUidStr) {
-				uid = v
-			}
-		}
-		if let .Some(gGidStr) = globalPax.Get("gid") {
-			if let .Some(v) = ParsePaxUnsignedInt(gGidStr) {
-				gid = v
-			}
-		}
-		if let .Some(gMtimeStr) = globalPax.Get("mtime") {
-			if let .Some(v) = ParsePaxInt(gMtimeStr) {
-				mtime = v
-			}
-		}
-
-		if let .Some(gnuP) = nextGnuPath {
-			resolvedPath = gnuP
-		}
-		if let .Some(gnuL) = nextGnuLink {
-			linkname = gnuL
-		}
-
-		if hasNextPax {
-			if let .Some(pp) = nextPax.Get("path") {
-				resolvedPath = if pp.Len() > 0 { pp } else { ustarPath }
-			}
-			if let .Some(pl) = nextPax.Get("linkpath") {
-				linkname = if pl.Len() > 0 { pl } else { hdrLinkname }
-			}
-			if let .Some(pu) = nextPax.Get("uname") {
-				uname = if pu.Len() > 0 { pu } else { hdrUname }
-			}
-			if let .Some(pg) = nextPax.Get("gname") {
-				gname = if pg.Len() > 0 { pg } else { hdrGname }
-			}
-			if let .Some(pUidStr) = nextPax.Get("uid") {
-				if pUidStr.Len() == 0 {
-					uid = hdrUid
-				} else {
-					if let .Some(v) = ParsePaxUnsignedInt(pUidStr) {
-						uid = v
-					}
-				}
-			}
-			if let .Some(pGidStr) = nextPax.Get("gid") {
-				if pGidStr.Len() == 0 {
-					gid = hdrGid
-				} else {
-					if let .Some(v) = ParsePaxUnsignedInt(pGidStr) {
-						gid = v
-					}
-				}
-			}
-			if let .Some(pMtimeStr) = nextPax.Get("mtime") {
-				if pMtimeStr.Len() == 0 {
-					mtime = hdrMtime
-				} else {
-					if let .Some(v) = ParsePaxInt(pMtimeStr) {
-						mtime = v
-					}
-				}
-			}
-		}
-
-		nextPax = [:]
-		hasNextPax = false
-		nextGnuPath = .None
-		nextGnuLink = .None
-
-		if resolvedPath.Len() == 0 {
-			return .Err(TarError.New(.InvalidHeader, "tar: decoded entry has empty path"))
-		}
-
-		var kind: EntryKind = .Regular
-		if typeFlag == b'0' || typeFlag == b'7' {
-			kind = .Regular
-		} else if typeFlag == 0 as U8 {
-			if size == 0 && resolvedPath.EndsWith("/") {
-				kind = .Directory
-			} else {
-				kind = .Regular
-			}
-		} else if typeFlag == b'5' {
-			kind = .Directory
-		} else if typeFlag == b'2' {
-			kind = .Symlink
-		} else {
-			return .Err(TarError.New(.InvalidHeader, "tar: unsupported entry typeflag: ${typeFlag as I64}"))
-		}
-
-		if enforceLimits {
-			if entries.Len() >= maxEntries {
-				return .Err(TarError.New(.LimitExceeded, "tar: entry count exceeds configured limit"))
-			}
-			if kind == .Regular {
-				if size > maxEntryBytes {
-					return .Err(TarError.New(.LimitExceeded, "tar: entry payload exceeds configured maxEntryBytes: " + resolvedPath))
-				}
-				if maxTotalBytes - totalPayloadBytes < size {
-					return .Err(TarError.New(.LimitExceeded, "tar: archive payload exceeds configured maxTotalBytes"))
-				}
-				totalPayloadBytes += size
-			}
-		}
-
-		let entryData: List[U8] = if kind == .Regular && size > 0 {
-			CopyBytesRange(archiveBytes, dataStart, dataStart + size)
-		} else {
-			[]
-		}
-		entries.Push(Entry{
-			path: resolvedPath
-			kind: kind
-			mode: mode
-			uid: uid
-			gid: gid
-			mtime: mtime
-			uname: uname
-			gname: gname
-			linkname: linkname
-			data: entryData
-		})
+	var estCap = archiveBytes.Len() / 4096
+	if estCap < 16 {
+		estCap = 16
 	}
-
-	if hasNextPax || nextGnuPath != .None || nextGnuLink != .None {
-		return .Err(TarError.New(.Truncated, "tar: unexpected EOF after extended header"))
+	if estCap > 1024 {
+		estCap = 1024
+	}
+	if enforceLimits && maxEntries < estCap {
+		estCap = maxEntries
+	}
+	let entries = List[Entry].WithCapacity(estCap)
+	var reader = if enforceLimits {
+		try TarSliceReader.WithLimits(archiveBytes, maxEntries, maxEntryBytes, maxTotalBytes)
+	} else {
+		TarSliceReader.New(archiveBytes)
+	}
+	for true {
+		match try reader.Next() {
+			.Some(view) => entries.Push(view.ToEntry())
+			.None => break
+		}
 	}
 	.Ok(entries)
 }

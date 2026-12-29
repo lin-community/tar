@@ -36,6 +36,18 @@ fun BenchTarEncodeAndDecode(b: ^testing.Bench) {
 		}
 	}
 
+	b.Run("encode_into_16x4k") { sb =>
+		let dst = List[U8].WithCapacity(encoded.Len())
+		sb.SetBytes(encoded.Len())
+		sb.Iter { =>
+			dst.Clear()
+			match EncodeInto(entries, dst) {
+				.Ok(n) => sb.Keep(n)
+				.Err(_) => {}
+			}
+		}
+	}
+
 	b.Run("decode_16x4k") { sb =>
 		sb.SetBytes(encoded.Len())
 		sb.Iter { =>
@@ -43,6 +55,23 @@ fun BenchTarEncodeAndDecode(b: ^testing.Bench) {
 				.Ok(es) => sb.Keep(es.Len())
 				.Err(_) => {}
 			}
+		}
+	}
+
+	b.Run("slice_scan_16x4k") { sb =>
+		let archSlice = encoded.AsSlice()
+		sb.SetBytes(archSlice.Len())
+		sb.Iter { =>
+			var rd = TarSliceReader.New(archSlice)
+			var total: I64 = 0
+			for true {
+				match rd.Next() {
+					.Ok(.Some(e)) => total += e.data.Len()
+					.Ok(.None) => break
+					.Err(_) => break
+				}
+			}
+			sb.Keep(total)
 		}
 	}
 }
