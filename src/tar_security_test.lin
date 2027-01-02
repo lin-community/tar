@@ -1,0 +1,200 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.io
+import std.os
+import std.testing
+
+struct TarSecMemReader {
+	data: List[U8]
+	pos: I64
+	chunk: I64
+}
+
+def TarSecMemReader: io.Reader {
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max <= 0 {
+			return .Ok(0)
+		}
+		let rem = self.data.Len() - self.pos
+		if rem <= 0 {
+			return .Ok(0)
+		}
+		var take = max
+		if self.chunk < take {
+			take = self.chunk
+		}
+		if rem < take {
+			take = rem
+		}
+		buf.AppendSlice(self.data.AsSlice()[self.pos..self.pos + take])
+		self.pos += take
+		.Ok(take)
+	}
+}
+
+@Test
+fun TestPathTraversalAndUnsafePathGuards(t: ^testing.Test) {
+	let badPaths: List[String] = [
+		"", ".", "./", "..", "../etc/passwd", "sub/../../escape.txt", "/etc/passwd",
+		#"\windows\system32\cmd.exe"#, "sub\\evil.txt", "C:/Windows/win.ini", "C:relative.txt",
+		"drive:escape/file.txt",
+	]
+	for p in badPaths {
+		t.Assert(!IsSafePath(p), "IsSafePath must reject: " + p)
+	}
+	t.Assert(IsSafePath("a/b/c.txt"), "normal relative path must be safe")
+	t.Assert(IsSafePath("./a/./b.txt"), "dot-prefixed relative path must be safe")
+
+	let tmpRoot = os.TempDir() + "/tar_sec_traversal_test"
+	_ = fs.RemoveAll(tmpRoot)
+	defer {
+		_ = fs.RemoveAll(tmpRoot)
+	}
+
+	let evilEntries: List[Entry] = [Entry.File("../escape.txt", "boom")]
+	let evilArc = match Encode(evilEntries) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("encode failed: " + e.ToString())
+			return
+		}
+	}
+	match ExtractToDir(evilArc, tmpRoot) {
+		.Ok(_) => t.Fail("ExtractToDir must reject ../ traversal")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.UnsafePath, "traversal must fail with UnsafePath")
+	}
+
+	// Streaming TarReader must also reject traversal entries.
+	var reader = TarReader[TarSecMemReader].New(TarSecMemReader{ data: evilArc; pos: 0; chunk: 256 }, TarLimits{})
+	match reader.Next() {
+		.Ok(_) => t.Fail("TarReader must reject unsafe entry path")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.UnsafePath, "TarReader must fail with UnsafePath")
+	}
+}
+
+@Test
+fun TestSymlinkEscapeCycleAndAmplificationBombGuards(t: ^testing.Test) {
+	let tmpRoot = os.TempDir() + "/tar_sec_symlink_test"
+	_ = fs.RemoveAll(tmpRoot)
+	defer {
+		_ = fs.RemoveAll(tmpRoot)
+	}
+
+	// 1. Absolute symlink target must fail closed.
+	let absSym = match Encode([Entry.Symlink("link", "/etc/passwd")]) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("encode failed: " + e.ToString())
+			return
+		}
+	}
+	match ExtractToDir(absSym, tmpRoot) {
+		.Ok(_) => t.Fail("absolute symlink must be rejected")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.UnsafePath, "absolute symlink must return UnsafePath")
+	}
+
+	// 2. Relative symlink escaping root must fail closed.
+	let escSym = match Encode([Entry.Symlink("sub/link", "../../outside")]) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("encode failed: " + e.ToString())
+			return
+		}
+	}
+	match ExtractToDir(escSym, tmpRoot) {
+		.Ok(_) => t.Fail("escaping relative symlink must be rejected")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.UnsafePath, "escaping symlink must return UnsafePath")
+	}
+
+	// 3. Symlink cycle must fail closed with LimitExceeded (MAX_SYMLINK_HOPS).
+	let cycSym = match Encode([Entry.Symlink("a", "b"), Entry.Symlink("b", "a")]) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("encode failed: " + e.ToString())
+			return
+		}
+	}
+	match ExtractToDir(cycSym, tmpRoot) {
+		.Ok(_) => t.Fail("symlink cycle must be rejected")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.LimitExceeded, "symlink cycle must return LimitExceeded")
+	}
+
+	// 4. Symlink amplification bomb: 1 file of 2048 bytes + 4 symlinks pointing to it = 10240 materialized bytes.
+	let sb = StringBuilder.WithCapacity(2048)
+	var i: I64 = 0
+	for i < 2048 {
+		sb.AppendByte(b'A')
+		i += 1
+	}
+	let ampEntries: List[Entry] = [
+		Entry.File("base.bin", sb.Build()),
+		Entry.Symlink("s1.bin", "base.bin"),
+		Entry.Symlink("s2.bin", "base.bin"),
+		Entry.Symlink("s3.bin", "base.bin"),
+		Entry.Symlink("s4.bin", "base.bin"),
+	]
+	let ampArc = match Encode(ampEntries) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("encode failed: " + e.ToString())
+			return
+		}
+	}
+	let tightLimits = ExtractLimits{
+		maxEntries: 16
+		maxEntryBytes: 4096
+		maxTotalBytes: 6000
+		allowSymlinks: true
+	}
+	match ExtractToDirWithLimits(ampArc, tmpRoot, tightLimits) {
+		.Ok(_) => t.Fail("symlink amplification exceeding maxTotalBytes must fail closed")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.LimitExceeded, "symlink amplification must return LimitExceeded")
+	}
+
+	// 5. Strict policy rejects even safe internal symlinks.
+	match ExtractToDirWithLimits(ampArc, tmpRoot, ExtractLimits.Strict()) {
+		.Ok(_) => t.Fail("ExtractLimits.Strict must reject symlinks")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.UnsafePath, "strict symlink policy must return UnsafePath")
+	}
+}
+
+@Test
+fun TestSizeAndEntryCountBombLimitsFailClosed(t: ^testing.Test) {
+	let many: List[Entry] = []
+	var i: I64 = 0
+	for i < 12 {
+		many.Push(Entry.File("f${i}.txt", "0123456789"))
+		i += 1
+	}
+	let arc = match Encode(many) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("encode failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Entry-count limit enforced in DecodeWithLimits, DecodeSliceWithLimits, and TarReader.
+	match DecodeWithLimits(arc, 5, 1024, 4096) {
+		.Ok(_) => t.Fail("DecodeWithLimits must reject entry count bomb")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.LimitExceeded, "entry count must fail with LimitExceeded")
+	}
+	match DecodeSliceWithLimits(arc.AsSlice(), 12, 5, 4096) {
+		.Ok(_) => t.Fail("DecodeSliceWithLimits must reject per-entry size bomb")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.LimitExceeded, "per-entry size must fail with LimitExceeded")
+	}
+	match DecodeSliceWithLimits(arc.AsSlice(), 12, 1024, 50) {
+		.Ok(_) => t.Fail("DecodeSliceWithLimits must reject total payload bomb")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.LimitExceeded, "total size must fail with LimitExceeded")
+	}
+
+	var reader = TarReader[TarSecMemReader].New(
+		TarSecMemReader{ data: arc; pos: 0; chunk: 512 },
+		TarLimits{ maxArchiveBytes: 1_048_576; maxEntries: 4 },
+	)
+	match reader.Next() {
+		.Ok(_) => t.Fail("TarReader must reject archive exceeding maxEntries")
+		.Err(e) => t.Equal(e.kind, TarErrorKind.LimitExceeded, "TarReader maxEntries must fail with LimitExceeded")
+	}
+}

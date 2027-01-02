@@ -1,0 +1,343 @@
+//! `@NoGC` POSIX.1-1988 `ustar` 512-byte header writing and checksum finalization kernels for `tar`.
+
+import core.mem
+import core.simd
+
+const HDR_ERR_OK: I32 = 0
+const HDR_ERR_NEG_NUM: I32 = 1
+const HDR_ERR_OVERFLOW_NUM: I32 = 2
+const HDR_ERR_PATH_NUL: I32 = 3
+const HDR_ERR_META_NUL: I32 = 4
+
+/// Copies up to `maxLen` bytes of `s` into `p + offset` via `core.mem.Copy`.
+// SAFETY: caller guarantees `p + offset .. p + offset + maxLen` is valid writable memory.
+@NoGC
+unsafe fun WriteStringFieldPtr(p: *U8, offset: I64, maxLen: I64, s: String) {
+	let n = s.Len()
+	if n == 0 || maxLen <= 0 {
+		return
+	}
+	let limit = if n < maxLen { n } else { maxLen }
+	if limit < 16 {
+		// SAFETY: caller guarantees `p + offset .. p + offset + limit` is writable; `i < limit <= n`.
+		unsafe {
+			let dst = p + offset
+			var i: I64 = 0
+			for i < limit {
+				*(dst + i) = s.ByteAt(i)
+				i += 1
+			}
+		}
+		return
+	}
+	let bs = s.Bytes()
+	fixed (bs) {
+		// SAFETY: `bs` is pinned with length `n >= limit`; destination has at least `maxLen >= limit` writable bytes.
+		unsafe {
+			mem.Copy(p + offset, bs.AsPtr(), limit)
+		}
+	}
+}
+
+/// Copies up to `maxLen` bytes of `s` into `p + offset`, returning `false` if any byte of `s` is NUL.
+/// Uses a pin-free `@NoGC` loop for short strings `< 16` bytes and `U8x16` SIMD + `core.mem.Copy` for longer strings.
+// SAFETY: caller guarantees `p + offset .. p + offset + maxLen` is valid writable memory.
+@NoGC
+unsafe fun WriteStringFieldNoNulPtr(p: *U8, offset: I64, maxLen: I64, s: String) -> Bool {
+	let n = s.Len()
+	if n == 0 {
+		return true
+	}
+	let limit = if n < maxLen { n } else { maxLen }
+	if n < 16 {
+		// SAFETY: caller guarantees `p + offset .. p + offset + limit` is writable; `i < n` checks every byte of `s`.
+		unsafe {
+			let dst = p + offset
+			var i: I64 = 0
+			for i < limit {
+				let b = s.ByteAt(i)
+				if b == 0u8 {
+					return false
+				}
+				*(dst + i) = b
+				i += 1
+			}
+			for i < n {
+				if s.ByteAt(i) == 0u8 {
+					return false
+				}
+				i += 1
+			}
+		}
+		return true
+	}
+	let bs = s.Bytes()
+	fixed (bs) {
+		// SAFETY: `bs` is pinned with length `n`; destination has at least `maxLen >= limit` writable bytes.
+		unsafe {
+			let sp = bs.AsPtr()
+			let vZero = simd.U8x16.Zero()
+			var i: I64 = 0
+			let limit16 = n - 16
+			for i <= limit16 {
+				if simd.U8x16.Load(sp + i).EqMask(vZero) != 0u32 {
+					return false
+				}
+				i += 16
+			}
+			for i < n {
+				if *(sp + i) == 0u8 {
+					return false
+				}
+				i += 1
+			}
+			mem.Copy(p + offset, sp, limit)
+		}
+	}
+	true
+}
+
+/// `@NoGC` numeric header field writer returning `HDR_ERR_OK` or an error status code.
+// SAFETY: caller guarantees `p + offset .. p + offset + width` is valid writable memory (`width >= 2`).
+@NoGC
+unsafe fun WriteNumericFieldRaw(p: *U8, offset: I64, width: I64, value: I64) -> I32 {
+	if value < 0 {
+		return HDR_ERR_NEG_NUM
+	}
+	// SAFETY: caller guarantees `p + offset .. p + offset + width` is writable.
+	unsafe {
+		let fp = p + offset
+		if width == 8 && value <= 0o7777777 {
+			*(fp + 0) = (48 + ((value >> 18) & 7)) as U8
+			*(fp + 1) = (48 + ((value >> 15) & 7)) as U8
+			*(fp + 2) = (48 + ((value >> 12) & 7)) as U8
+			*(fp + 3) = (48 + ((value >> 9) & 7)) as U8
+			*(fp + 4) = (48 + ((value >> 6) & 7)) as U8
+			*(fp + 5) = (48 + ((value >> 3) & 7)) as U8
+			*(fp + 6) = (48 + (value & 7)) as U8
+			*(fp + 7) = 0u8
+			return HDR_ERR_OK
+		}
+		if width == 12 && value <= 0o77777777777 {
+			*(fp + 0) = (48 + ((value >> 30) & 7)) as U8
+			*(fp + 1) = (48 + ((value >> 27) & 7)) as U8
+			*(fp + 2) = (48 + ((value >> 24) & 7)) as U8
+			*(fp + 3) = (48 + ((value >> 21) & 7)) as U8
+			*(fp + 4) = (48 + ((value >> 18) & 7)) as U8
+			*(fp + 5) = (48 + ((value >> 15) & 7)) as U8
+			*(fp + 6) = (48 + ((value >> 12) & 7)) as U8
+			*(fp + 7) = (48 + ((value >> 9) & 7)) as U8
+			*(fp + 8) = (48 + ((value >> 6) & 7)) as U8
+			*(fp + 9) = (48 + ((value >> 3) & 7)) as U8
+			*(fp + 10) = (48 + (value & 7)) as U8
+			*(fp + 11) = 0u8
+			return HDR_ERR_OK
+		}
+		let octDigits = width - 1
+		let maxOctal = (1 << (octDigits * 3)) - 1
+		if value <= maxOctal {
+			var rem = value
+			var idx = octDigits - 1
+			for idx >= 0 {
+				*(fp + idx) = (48 + (rem & 7)) as U8
+				rem = rem >> 3
+				idx -= 1
+			}
+			*(fp + width - 1) = 0u8
+			return HDR_ERR_OK
+		}
+		var rem = value as U64
+		var idx = width - 1
+		for idx >= 1 {
+			*(fp + idx) = (rem & 0xffu64) as U8
+			rem = rem >> 8u64
+			idx -= 1
+		}
+		if rem > 0x3fu64 {
+			return HDR_ERR_OVERFLOW_NUM
+		}
+		*fp = (0x80u64 | rem) as U8
+	}
+	HDR_ERR_OK
+}
+
+@Cold
+fun HeaderWriteErr(code: I32) -> TarError {
+	if code == HDR_ERR_NEG_NUM {
+		return TarError.New(.InvalidInput, "tar: negative numeric header value")
+	}
+	if code == HDR_ERR_OVERFLOW_NUM {
+		return TarError.New(.LimitExceeded, "tar: numeric field exceeds base-256 capacity")
+	}
+	if code == HDR_ERR_PATH_NUL {
+		return TarError.New(.InvalidInput, "tar: entry path contains NUL byte")
+	}
+	TarError.New(.InvalidInput, "tar: entry metadata string contains NUL byte")
+}
+
+/// Writes an octal (or GNU/STAR base-256) numeric field directly into raw header pointer `p + offset`.
+// SAFETY: caller guarantees `p + offset .. p + offset + width` is valid writable memory (`width >= 2`).
+unsafe fun WriteNumericFieldPtr(p: *U8, offset: I64, width: I64, value: I64) -> Unit ! TarError {
+	// SAFETY: caller guarantees `p + offset .. p + offset + width` is writable.
+	let code = unsafe { WriteNumericFieldRaw(p, offset, width, value) }
+	if code != HDR_ERR_OK {
+		return .Err(HeaderWriteErr(code))
+	}
+	.Ok(.())
+}
+
+/// Computes and writes the 8-byte POSIX ustar header checksum directly into `p + HDR_CHKSUM_OFF`.
+// SAFETY: caller guarantees `p` points to 512 writable bytes.
+@NoGC
+unsafe fun FinalizeHeaderChecksumPtr(p: *U8) {
+	// SAFETY: caller guarantees `p` has 512 readable/writable bytes.
+	unsafe {
+		mem.Set(p + HDR_CHKSUM_OFF, b' ', HDR_CHKSUM_LEN)
+		let sum = SumBlock512Swar(p).0
+		let cp = p + HDR_CHKSUM_OFF
+		*(cp + 0) = (48 + ((sum >> 15) & 7)) as U8
+		*(cp + 1) = (48 + ((sum >> 12) & 7)) as U8
+		*(cp + 2) = (48 + ((sum >> 9) & 7)) as U8
+		*(cp + 3) = (48 + ((sum >> 6) & 7)) as U8
+		*(cp + 4) = (48 + ((sum >> 3) & 7)) as U8
+		*(cp + 5) = (48 + (sum & 7)) as U8
+		*(cp + 6) = 0u8
+		*(cp + 7) = b' '
+	}
+}
+
+/// `@NoGC` POSIX.1-1988 `ustar` 512-byte header formatter with optional single-pass SIMD NUL validation.
+// SAFETY: caller guarantees `p` points to 512 writable bytes.
+@NoGC
+unsafe fun WriteUstarHeaderRaw(
+	p: *U8,
+	name: String,
+	prefix: String,
+	mode: I64,
+	uid: I64,
+	gid: I64,
+	size: I64,
+	mtime: I64,
+	typeFlag: U8,
+	linkname: String,
+	uname: String,
+	gname: String,
+	checkNul: Bool,
+) -> I32 {
+	// SAFETY: caller guarantees `p` points to 512 writable bytes; all field offsets are within `[0, 512)`.
+	unsafe {
+		mem.Zero(p, BLOCK_SIZE)
+		if checkNul {
+			if !WriteStringFieldNoNulPtr(p, HDR_NAME_OFF, HDR_NAME_LEN, name) {
+				return HDR_ERR_PATH_NUL
+			}
+		} else {
+			WriteStringFieldPtr(p, HDR_NAME_OFF, HDR_NAME_LEN, name)
+		}
+		var rc = WriteNumericFieldRaw(p, HDR_MODE_OFF, HDR_MODE_LEN, mode & 0o7777777)
+		if rc != HDR_ERR_OK {
+			return rc
+		}
+		rc = WriteNumericFieldRaw(p, HDR_UID_OFF, HDR_UID_LEN, uid)
+		if rc != HDR_ERR_OK {
+			return rc
+		}
+		rc = WriteNumericFieldRaw(p, HDR_GID_OFF, HDR_GID_LEN, gid)
+		if rc != HDR_ERR_OK {
+			return rc
+		}
+		rc = WriteNumericFieldRaw(p, HDR_SIZE_OFF, HDR_SIZE_LEN, size)
+		if rc != HDR_ERR_OK {
+			return rc
+		}
+		rc = WriteNumericFieldRaw(p, HDR_MTIME_OFF, HDR_MTIME_LEN, mtime)
+		if rc != HDR_ERR_OK {
+			return rc
+		}
+		*(p + HDR_TYPEFLAG_OFF) = typeFlag
+		if checkNul {
+			if !WriteStringFieldNoNulPtr(p, HDR_LINKNAME_OFF, HDR_LINKNAME_LEN, linkname) {
+				return HDR_ERR_META_NUL
+			}
+		} else {
+			WriteStringFieldPtr(p, HDR_LINKNAME_OFF, HDR_LINKNAME_LEN, linkname)
+		}
+		*(p + HDR_MAGIC_OFF + 0) = b'u'
+		*(p + HDR_MAGIC_OFF + 1) = b's'
+		*(p + HDR_MAGIC_OFF + 2) = b't'
+		*(p + HDR_MAGIC_OFF + 3) = b'a'
+		*(p + HDR_MAGIC_OFF + 4) = b'r'
+		*(p + HDR_MAGIC_OFF + 5) = 0u8
+		*(p + HDR_VERSION_OFF + 0) = b'0'
+		*(p + HDR_VERSION_OFF + 1) = b'0'
+		if checkNul {
+			if !WriteStringFieldNoNulPtr(p, HDR_UNAME_OFF, HDR_UNAME_LEN, uname) {
+				return HDR_ERR_META_NUL
+			}
+			if !WriteStringFieldNoNulPtr(p, HDR_GNAME_OFF, HDR_GNAME_LEN, gname) {
+				return HDR_ERR_META_NUL
+			}
+			if !WriteStringFieldNoNulPtr(p, HDR_PREFIX_OFF, HDR_PREFIX_LEN, prefix) {
+				return HDR_ERR_PATH_NUL
+			}
+		} else {
+			WriteStringFieldPtr(p, HDR_UNAME_OFF, HDR_UNAME_LEN, uname)
+			WriteStringFieldPtr(p, HDR_GNAME_OFF, HDR_GNAME_LEN, gname)
+			WriteStringFieldPtr(p, HDR_PREFIX_OFF, HDR_PREFIX_LEN, prefix)
+		}
+		FinalizeHeaderChecksumPtr(p)
+	}
+	HDR_ERR_OK
+}
+
+/// Formats a complete 512-byte POSIX.1-1988 `ustar` header directly into `p`, checking NUL bytes in string fields.
+// SAFETY: caller guarantees `p` points to 512 writable bytes.
+unsafe fun WriteUstarHeaderCheckedPtr(
+	p: *U8,
+	name: String,
+	prefix: String,
+	mode: I64,
+	uid: I64,
+	gid: I64,
+	size: I64,
+	mtime: I64,
+	typeFlag: U8,
+	linkname: String,
+	uname: String,
+	gname: String,
+) -> Unit ! TarError {
+	// SAFETY: caller guarantees `p` points to 512 writable bytes.
+	let rc = unsafe {
+		WriteUstarHeaderRaw(p, name, prefix, mode, uid, gid, size, mtime, typeFlag, linkname, uname, gname, true)
+	}
+	if rc != HDR_ERR_OK {
+		return .Err(HeaderWriteErr(rc))
+	}
+	.Ok(.())
+}
+
+/// Formats a complete 512-byte POSIX.1-1988 `ustar` header directly into `p`.
+// SAFETY: caller guarantees `p` points to 512 writable bytes.
+unsafe fun WriteUstarHeaderPtr(
+	p: *U8,
+	name: String,
+	prefix: String,
+	mode: I64,
+	uid: I64,
+	gid: I64,
+	size: I64,
+	mtime: I64,
+	typeFlag: U8,
+	linkname: String,
+	uname: String,
+	gname: String,
+) -> Unit ! TarError {
+	// SAFETY: caller guarantees `p` points to 512 writable bytes.
+	let rc = unsafe {
+		WriteUstarHeaderRaw(p, name, prefix, mode, uid, gid, size, mtime, typeFlag, linkname, uname, gname, false)
+	}
+	if rc != HDR_ERR_OK {
+		return .Err(HeaderWriteErr(rc))
+	}
+	.Ok(.())
+}

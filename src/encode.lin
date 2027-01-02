@@ -41,114 +41,142 @@ fun ValidateAndEstimateEncodedSize(entries: List[Entry]) -> I64 ! TarError {
 	.Ok(total)
 }
 
-fun RollbackBytes(dst: List[U8], targetLen: I64) {
-	for dst.Len() > targetLen {
-		_ = dst.Pop()
-	}
-}
-
-fun AppendGnuLongHeaderInto(dst: List[U8], typeFlag: U8, text: String, zeroSlice: Slice[U8]) -> Unit ! TarError {
-	let hdr: Array[U8, 512] = Array.Zero()
-	let payloadLen = text.Len() + 1
-	// SAFETY: `hdr` is a local 512-byte stack array, valid for `[0, 512)` writes.
+// SAFETY: caller guarantees `dstPtr` points to at least `BLOCK_SIZE + padded(text.Len() + 1)` writable bytes.
+unsafe fun WriteGnuLongHeaderDirect(dstPtr: *U8, typeFlag: U8, text: String) -> I64 ! TarError {
+	let textLen = text.Len()
+	let payloadLen = textLen + 1
+	// SAFETY: caller guarantees `dstPtr` covers the 512-byte header and padded payload blocks.
 	try (unsafe {
-		WriteUstarHeaderPtr(
-			hdr.AsPtr(),
-			"././@LongLink",
-			"",
-			DEFAULT_FILE_MODE,
-			0,
-			0,
-			payloadLen,
-			0,
-			typeFlag,
-			"",
-			"",
-			"",
-		)
+		WriteUstarHeaderPtr(dstPtr, "././@LongLink", "", DEFAULT_FILE_MODE, 0, 0, payloadLen, 0, typeFlag, "", "", "")
 	})
-	dst.AppendSlice(hdr.AsSlice())
-	if text.Len() > 0 {
-		dst.AppendSlice(text.Bytes())
+	// SAFETY: caller guarantees `dstPtr` covers the 512-byte header and padded payload blocks.
+	let payPtr = unsafe { dstPtr + BLOCK_SIZE }
+	if textLen > 0 {
+		let bs = text.Bytes()
+		fixed (bs) {
+			// SAFETY: `bs` is pinned with length `textLen` and `payPtr` has at least `payloadLen` writable bytes.
+			unsafe {
+				mem.Copy(payPtr, bs.AsPtr(), textLen)
+			}
+		}
 	}
-	dst.Push(0u8)
+	// SAFETY: `payPtr + textLen` is within the reserved padded payload region.
+	unsafe {
+		*(payPtr + textLen) = 0u8
+		let rem = payloadLen & BLOCK_SIZE - 1
+		if rem != 0 {
+			mem.Zero(payPtr + payloadLen, BLOCK_SIZE - rem)
+		}
+	}
 	let rem = payloadLen & BLOCK_SIZE - 1
-	if rem != 0 {
-		dst.AppendSlice(zeroSlice[0..BLOCK_SIZE - rem])
+	let padded = if rem == 0 {
+		payloadLen
+	} else {
+		payloadLen + (BLOCK_SIZE - rem)
 	}
-	.Ok(.())
+	.Ok(BLOCK_SIZE + padded)
 }
 
-fun EncodeValidatedInto(entries: List[Entry], dst: List[U8], startLen: I64) -> I64 ! TarError {
-	let hdr: Array[U8, 512] = Array.Zero()
-	let zeros: Array[U8, 512] = Array.Zero()
-	let zeroSlice = zeros.AsSlice()
-
-	for entry in entries {
-		if entry.kind == .Symlink && entry.linkname.Len() > HDR_LINKNAME_LEN {
-			if let .Err(e) = AppendGnuLongHeaderInto(dst, b'K', entry.linkname, zeroSlice) {
-				RollbackBytes(dst, startLen)
-				return .Err(e)
-			}
-		}
-
-		var hdrName = entry.path
-		var hdrPrefix = ""
-		if entry.path.Len() > HDR_NAME_LEN {
-			let split = SplitUstarPath(entry.path)
-			if split.0 {
-				hdrPrefix = split.1
-				hdrName = split.2
-			} else {
-				if let .Err(e) = AppendGnuLongHeaderInto(dst, b'L', entry.path, zeroSlice) {
-					RollbackBytes(dst, startLen)
-					return .Err(e)
+fun EncodeValidatedInto(entries: List[Entry], dst: List[U8], startLen: I64, totalSize: I64) -> I64 ! TarError {
+	// SAFETY: caller reserved `totalSize` bytes beyond `startLen`; on any error `dst.SetLen(startLen)` rolls back,
+	// and on success every byte in `startLen..startLen + totalSize` is initialized before returning.
+	unsafe {
+		dst.SetLen(startLen + totalSize)
+	}
+	var errOut: ?TarError = .None
+	fixed (dst) {
+		// SAFETY: `dst` is pinned by `fixed` with length `startLen + totalSize <= dst.Cap()`;
+		// `totalSize` was precomputed by `ValidateAndEstimateEncodedSize`, keeping `pos <= startLen + totalSize`.
+		unsafe {
+			let basePtr = dst.AsPtr()
+			var pos = startLen
+			for entry in entries {
+				if entry.kind == .Symlink && entry.linkname.Len() > HDR_LINKNAME_LEN {
+					match WriteGnuLongHeaderDirect(basePtr + pos, b'K', entry.linkname) {
+						.Ok(adv) => {
+							pos += adv
+						}
+						.Err(e) => {
+							errOut = .Some(e)
+							break
+						}
+					}
 				}
-				hdrName = entry.path[0..HDR_NAME_LEN]
-				hdrPrefix = ""
-			}
-		}
 
-		let payloadSize = if entry.kind == .Regular {
-			entry.data.Len()
-		} else {
-			0
-		}
-		// SAFETY: `hdr` is a local 512-byte stack array, valid for `[0, 512)` writes.
-		let writeRes = unsafe {
-			WriteUstarHeaderCheckedPtr(
-				hdr.AsPtr(),
-				hdrName,
-				hdrPrefix,
-				entry.mode,
-				entry.uid,
-				entry.gid,
-				payloadSize,
-				entry.mtime,
-				entry.kind.TypeFlag(),
-				entry.linkname,
-				entry.uname,
-				entry.gname,
-			)
-		}
-		if let .Err(e) = writeRes {
-			RollbackBytes(dst, startLen)
-			return .Err(e)
-		}
-		dst.AppendSlice(hdr.AsSlice())
-		if payloadSize > 0 {
-			dst.AppendSlice(entry.data.AsSlice())
-			let rem = payloadSize & BLOCK_SIZE - 1
-			if rem != 0 {
-				dst.AppendSlice(zeroSlice[0..BLOCK_SIZE - rem])
+				var hdrName = entry.path
+				var hdrPrefix = ""
+				if entry.path.Len() > HDR_NAME_LEN {
+					let split = SplitUstarPath(entry.path)
+					if split.0 {
+						hdrPrefix = split.1
+						hdrName = split.2
+					} else {
+						match WriteGnuLongHeaderDirect(basePtr + pos, b'L', entry.path) {
+							.Ok(adv) => {
+								pos += adv
+							}
+							.Err(e) => {
+								errOut = .Some(e)
+								break
+							}
+						}
+						hdrName = entry.path[0..HDR_NAME_LEN]
+						hdrPrefix = ""
+					}
+				}
+
+				let payloadSize = if entry.kind == .Regular {
+					entry.data.Len()
+				} else {
+					0
+				}
+				let writeRes = WriteUstarHeaderCheckedPtr(
+					basePtr + pos,
+					hdrName,
+					hdrPrefix,
+					entry.mode,
+					entry.uid,
+					entry.gid,
+					payloadSize,
+					entry.mtime,
+					entry.kind.TypeFlag(),
+					entry.linkname,
+					entry.uname,
+					entry.gname,
+				)
+				if let .Err(e) = writeRes {
+					errOut = .Some(e)
+					break
+				}
+				pos += BLOCK_SIZE
+				if payloadSize > 0 {
+					let dataSl = entry.data.AsSlice()
+					fixed (dataSl) {
+						mem.Copy(basePtr + pos, dataSl.AsPtr(), payloadSize)
+					}
+					pos += payloadSize
+					let rem = payloadSize & BLOCK_SIZE - 1
+					if rem != 0 {
+						let pad = BLOCK_SIZE - rem
+						mem.Zero(basePtr + pos, pad)
+						pos += pad
+					}
+				}
+			}
+			if errOut == .None {
+				// Two 512-byte zero blocks marking end-of-archive.
+				mem.Zero(basePtr + pos, BLOCK_SIZE * EOF_ZERO_BLOCKS)
 			}
 		}
 	}
-
-	// Two 512-byte zero blocks marking end-of-archive
-	dst.AppendSlice(zeroSlice)
-	dst.AppendSlice(zeroSlice)
-	.Ok(dst.Len() - startLen)
+	if let .Some(e) = errOut {
+		// SAFETY: restores `dst` to its exact pre-call initialized length `startLen <= dst.Cap()`.
+		unsafe {
+			dst.SetLen(startLen)
+		}
+		return .Err(e)
+	}
+	.Ok(totalSize)
 }
 
 /// Appends `entries` encoded as a POSIX.1-1988 `ustar` tar byte stream directly into `dst`, returning the number of bytes appended.
@@ -157,14 +185,14 @@ pub fun EncodeInto(entries: List[Entry], dst: List[U8]) -> I64 ! TarError {
 	let totalSize = try ValidateAndEstimateEncodedSize(entries)
 	let startLen = dst.Len()
 	dst.Reserve(totalSize)
-	EncodeValidatedInto(entries, dst, startLen)
+	EncodeValidatedInto(entries, dst, startLen, totalSize)
 }
 
 /// Encodes `entries` into a POSIX.1-1988 `ustar` tar byte stream (with automatic `ustar` `prefix` splitting, GNU `././@LongLink` fallback for paths > 255 bytes or unsplittable long names/links, 512-byte block padding, and two 512-byte EOF zero blocks).
 pub fun Encode(entries: List[Entry]) -> List[U8] ! TarError {
 	let totalSize = try ValidateAndEstimateEncodedSize(entries)
 	let out = List[U8].WithCapacity(totalSize)
-	_ = try EncodeValidatedInto(entries, out, 0)
+	_ = try EncodeValidatedInto(entries, out, 0, totalSize)
 	.Ok(out)
 }
 

@@ -68,10 +68,13 @@ def[R] TarReader[R] where R: io.Reader {
 			}
 			raw.AppendSlice(chunk.AsSlice()[0..n])
 		}
-		let decoded = try Decode(raw)
-		if decoded.Len() > self.limits.maxEntries {
-			return .Err(TarError.New(.LimitExceeded, "tar stream exceeds maxEntries"))
-		}
+		// Enforce entry count and payload budgets during decode so entry-count bombs fail closed early.
+		let decoded = try DecodeWithLimits(
+			raw,
+			self.limits.maxEntries,
+			self.limits.maxArchiveBytes,
+			self.limits.maxArchiveBytes,
+		)
 		for e in decoded {
 			if !IsSafePath(e.path) {
 				return .Err(TarError.New(.UnsafePath, "tar stream unsafe entry path: " + e.path))
